@@ -51,18 +51,18 @@ it("suspends the gate for an external editor and refuses other handoffs until it
 	const gate = new TerminalGate(device, () => false);
 	gate.start();
 	const view = gate.createView();
-	view.setTitle("会话 A");
+	view.setTitle("Session A");
 	gate.handoff(view, noop, noop, noop);
 	const other = gate.createView();
 
 	await gate.edit(view, async () => {
 		expect(device.stops).toBe(1);
-		expect(() => gate.handoff(other, noop, noop, noop)).toThrow("请先关闭外部编辑器");
+		expect(() => gate.handoff(other, noop, noop, noop)).toThrow("Close the external editor first");
 		view.write("hidden");
 		expect(device.writes).toEqual([]);
 	});
 
 	expect(device.starts).toBe(2);
-	expect(device.titles.at(-1)).toBe("会话 A");
-	await expect(gate.edit(other, async () => {})).rejects.toThrow("当前终端不可用");
+	expect(device.titles.at(-1)).toBe("Session A");
+	await expect(gate.edit(other, async () => {})).rejects.toThrow("The terminal is not available");
 });

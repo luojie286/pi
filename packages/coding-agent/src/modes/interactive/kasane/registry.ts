@@ -48,15 +48,15 @@ export class Project {
 
 	open(info: SessionInfo) {
 		if (!this.persist || !existsSync(info.path) || canonical(info.cwd) !== this.root)
-			throw new Error("无法读取本项目历史");
+			throw new Error("Cannot read this project's history");
 		// Validate again after listing. SessionManager.open otherwise creates a new
 		// history for missing paths or may migrate the wrong project's file.
 		const header = SessionManager.peekHeader(info.path);
 		if (!header?.cwd || canonical(header.cwd) !== this.root || header.id !== info.id)
-			throw new Error("会话文件已改变");
+			throw new Error("The session file changed");
 		const manager = SessionManager.open(info.path, this.dir);
 		if (canonical(manager.getCwd()) !== this.root || manager.getSessionId() !== info.id)
-			throw new Error("会话身份不匹配");
+			throw new Error("Session identity does not match");
 		return manager;
 	}
 }

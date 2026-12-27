@@ -23,7 +23,8 @@ export class WritePolicy {
 	transfer(target: Participant) {
 		const previous = this.owner;
 		if (previous === target) return;
-		if (previous?.busy() || target.busy()) throw new Error("请等待双方空闲并清空队列后交接写入权");
+		if (previous?.busy() || target.busy())
+			throw new Error("Wait until both sessions are idle with empty queues before transferring write access");
 		// No await between revocation and grant. If reconfiguring a prompt
 		// fails, leave the new session restricted before restoring the old one.
 		try {

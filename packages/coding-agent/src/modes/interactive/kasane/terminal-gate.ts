@@ -35,7 +35,7 @@ export class TerminalGate {
 	// Ownership is synchronous. Never await model work, a dialog, or startup
 	// inside this transaction. A successful mount includes a synchronous frame.
 	handoff(target: TerminalView, pause: () => void, mount: () => void, rollback: () => void) {
-		if (this.external) throw new Error("请先关闭外部编辑器");
+		if (this.external) throw new Error("Close the external editor first");
 		const previous = this.owner;
 		try {
 			pause();
@@ -51,7 +51,7 @@ export class TerminalGate {
 	}
 
 	async edit<T>(view: TerminalView, run: () => Promise<T>) {
-		if (this.owner !== view || this.external) throw new Error("当前终端不可用");
+		if (this.owner !== view || this.external) throw new Error("The terminal is not available");
 		this.external = true;
 		this.stop();
 		try {

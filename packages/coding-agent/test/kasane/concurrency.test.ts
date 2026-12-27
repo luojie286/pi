@@ -94,7 +94,7 @@ it("routes 100 switches and paste to one owner and rolls back a failed frame", (
 	}
 	gate.start();
 	switchView(0);
-	device.input?.("中文");
+	device.input?.("ab");
 	for (let n = 0; n < 100; n++) {
 		device.input?.("\x1b[17~");
 		views[1 - active].write("leak");
@@ -114,7 +114,7 @@ it("routes 100 switches and paste to one owner and rolls back a failed frame", (
 	).toThrow("frame");
 	const paste = "\x1b[200~a\n\x1b[17~b\x1b[201~";
 	device.input?.(paste);
-	expect(drafts).toEqual([`中文${"!".repeat(50)}${paste}`, "!".repeat(50)]);
+	expect(drafts).toEqual([`ab${"!".repeat(50)}${paste}`, "!".repeat(50)]);
 	expect(device.starts).toBe(1);
 	gate.stop();
 	expect(device.stops).toBe(1);

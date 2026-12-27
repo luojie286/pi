@@ -823,7 +823,8 @@ export class InteractiveMode {
 			...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
 		}));
 
-		if (this.options.managed) slashCommands.push({ name: "kasane", description: "管理会话 · new [名称] · quit" });
+		if (this.options.managed)
+			slashCommands.push({ name: "kasane", description: "Manage sessions · new [name] · quit" });
 		// Convert extension commands to SlashCommand format
 		const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
 		const extensionCommands: SlashCommand[] = this.session.extensionRunner
@@ -5395,7 +5396,7 @@ export class InteractiveMode {
 					onTuiModeChange: (mode) => {
 						if (this.options.managed) {
 							selector?.getSettingsList().updateValue("tui-mode", this.ui.mode);
-							this.showWarning("Kasane 仅支持全屏模式");
+							this.showWarning("Kasane supports fullscreen mode only");
 							return;
 						}
 						if (!this.switchTuiMode(mode)) {
@@ -6005,7 +6006,7 @@ export class InteractiveMode {
 	showSessionSelector(): void {
 		const managed = this.options.managed;
 		if (managed && !this.sessionManager.isPersisted()) {
-			this.showWarning("--no-session 模式下无法恢复历史会话");
+			this.showWarning("Cannot restore history sessions in --no-session mode");
 			return;
 		}
 		this.showSelector((done) => {
@@ -7417,7 +7418,7 @@ export class InteractiveMode {
 	}
 
 	private rejectReplacement() {
-		this.showWarning("Kasane 不支持替换活动会话，请使用 /kasane new 或 /resume");
+		this.showWarning("Kasane does not replace the active session. Use /kasane new or /resume");
 		return { cancelled: true };
 	}
 

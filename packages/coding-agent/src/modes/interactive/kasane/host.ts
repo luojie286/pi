@@ -47,7 +47,10 @@ async function bounded(operation: Promise<void>) {
 		await Promise.race([
 			operation,
 			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new Error("任务仍未退出，写入权保留。请重试关闭")), 10000);
+				timer = setTimeout(
+					() => reject(new Error("The turn has not exited; write access is kept. Try closing again")),
+					10000,
+				);
 			}),
 		]);
 	} finally {
@@ -124,7 +127,7 @@ export class KasaneHost {
 		const message = error instanceof Error ? error.message : String(error);
 		const active = this.registry.active;
 		if (active) active.mode.showWarning(clean(message));
-		else this.done.reject(new Error(`${message}。请重启 Pi 并用 /resume 恢复历史`));
+		else this.done.reject(new Error(`${message}. Restart Pi and restore history with /resume`));
 	}
 
 	private route(data: string) {
@@ -168,7 +171,7 @@ export class KasaneHost {
 			deleteBlockReason: (path) => {
 				const file = canonical(path);
 				if (this.tabForFile(file) || this.isOpening(file)) {
-					return "该会话仍在使用，请先在会话面板按 D 关闭，再用 /resume 删除";
+					return "This session is still open. Close it with D in the session panel, then delete it with /resume";
 				}
 				return undefined;
 			},
@@ -178,7 +181,7 @@ export class KasaneHost {
 				if (target && target.status.phase !== "closing") {
 					target.session.setSessionName(name);
 				} else if (target || this.isOpening(file)) {
-					this.warn("会话正在打开或关闭，请稍后重试");
+					this.warn("The session is opening or closing, try again shortly");
 				} else {
 					return false;
 				}
@@ -188,7 +191,9 @@ export class KasaneHost {
 				this.keys.reload();
 				tab.toggleKeys = availableKeys(this.keys, keys);
 				if (!tab.toggleKeys.length)
-					tab.mode.showWarning("会话快捷键冲突或已禁用。请使用 /kasane 或重新绑定 app.kasane.toggle");
+					tab.mode.showWarning(
+						"The session shortcut conflicts or is disabled. Use /kasane or rebind app.kasane.toggle",
+					);
 			},
 			close: (all) => {
 				if (all) void this.quit();
@@ -235,12 +240,13 @@ export class KasaneHost {
 
 	private footer(current: Tab) {
 		const toggle = current.toggleKeys[0]?.toUpperCase() ?? "/kasane";
-		return `${clean(current.title)} · ${summary([...this.registry.tabs.values()].map((t) => t.status))} · ${toggle} 会话`;
+		return `${clean(current.title)} · ${summary([...this.registry.tabs.values()].map((t) => t.status))} · ${toggle} sessions`;
 	}
 
 	private activate(tab: Tab) {
 		const old = this.registry.active;
-		if (!this.registry.current(tab) || tab.status.phase === "closing") throw new Error("目标会话已关闭");
+		if (!this.registry.current(tab) || tab.status.phase === "closing")
+			throw new Error("The target session is closed");
 		this.dismiss();
 		if (old === tab) return;
 		this.gate.handoff(
@@ -259,7 +265,7 @@ export class KasaneHost {
 					old?.mode.resumeView();
 				} catch (error) {
 					this.gate.stop();
-					this.done.reject(new Error(`终端恢复失败，请重启并用 /resume 恢复。 ${error}`));
+					this.done.reject(new Error(`Terminal restore failed. Restart and restore with /resume. ${error}`));
 				}
 			},
 		);
@@ -301,19 +307,19 @@ export class KasaneHost {
 				else if (action === "/resume") tab.mode.showSessionSelector();
 				else if (action === "/new" || /^\/kasane\s+new(?:\s|$)/.test(text))
 					this.open(text.replace(/^\/(?:kasane\s+)?new\s*/, ""));
-				else this.warn("用法 /kasane · /kasane new 名称 · /kasane quit");
+				else this.warn("Usage: /kasane · /kasane new <name> · /kasane quit");
 			});
 			return true;
 		}
 		if (["/fork", "/clone", "/import"].includes(action)) {
-			this.warn("Kasane 不支持替换会话，请使用 /kasane new 或 /resume");
+			this.warn("Kasane does not replace sessions. Use /kasane new or /resume");
 			return true;
 		}
 		if (
 			this.policy.owner !== tab &&
 			(text.startsWith("!") || ["/export", "/share", "/debug", "/bug"].includes(action))
 		) {
-			this.warn("只读会话禁止此操作。请在会话面板申请写入权");
+			this.warn("Read-only sessions cannot do this. Request write access in the session panel");
 			return true;
 		}
 		return false;
@@ -389,7 +395,7 @@ export class KasaneHost {
 	private panel(history?: SessionInfo[]) {
 		this.dismiss();
 		const active = this.registry.active;
-		if (!active) throw new Error("没有活动会话");
+		if (!active) throw new Error("No active session");
 		const panel = new Panel({
 			keys: this.keys,
 			height: () => this.device.rows,
@@ -438,8 +444,12 @@ export class KasaneHost {
 				const path = realpathSync.native(resolve(root, action.value.replace(/^@/, "")));
 				const ref = relative(root, path);
 				if (isAbsolute(ref) || ref.startsWith(`..${sep}`) || !statSync(path).isFile())
-					throw new Error("请选择项目内的文件");
-				return this.open("", undefined, `请读取 @${/\s/.test(ref) ? `"${ref}"` : ref} ，按此文档验证项目。`);
+					throw new Error("Choose a file inside the project");
+				return this.open(
+					"",
+					undefined,
+					`Read @${/\s/.test(ref) ? `"${ref}"` : ref} and verify the project against this document.`,
+				);
 			}
 		}
 		if (history) {
@@ -462,7 +472,7 @@ export class KasaneHost {
 			case "close":
 				return this.requestClose(tab);
 			case "abort":
-				return this.confirm(`中止本轮并清空队列？ ${tab.impact()}`, () => {
+				return this.confirm(`Abort this turn and clear the queue? ${tab.impact()}`, () => {
 					if (this.registry.current(tab)) void bounded(tab.abort()).catch((e) => this.warn(e));
 				});
 		}
@@ -479,8 +489,9 @@ export class KasaneHost {
 		if (!this.registry.current(tab)) return;
 		const last = this.registry.tabs.size === 1;
 		if (last || tab.busy() || tab.mode.hasDraft) {
-			this.confirm(`${last ? "关闭最后一个会话并退出 Pi" : "中止并关闭会话"}？ ${tab.impact()}`, () =>
-				this.close(tab),
+			this.confirm(
+				`${last ? "Close the last session and quit Pi" : "Abort and close the session"}? ${tab.impact()}`,
+				() => this.close(tab),
 			);
 		} else this.close(tab);
 	}
@@ -507,7 +518,7 @@ export class KasaneHost {
 			.filter((t) => t.busy() || t.mode.hasDraft)
 			.map((t) => `${t.impact()} · ${label(t.status)}`);
 		this.confirm(
-			`退出全部 ${this.registry.tabs.size} 个会话？未发送草稿会丢失。 ${details.join(" / ")}`,
+			`Quit all ${this.registry.tabs.size} sessions? Unsent drafts are lost. ${details.join(" / ")}`,
 			() => void this.quit(),
 		);
 	}

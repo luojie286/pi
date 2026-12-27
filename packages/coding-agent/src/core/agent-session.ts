@@ -722,7 +722,8 @@ export class AgentSession {
 		{ toolCall, args }: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
-		if (!this.toolAllowed(toolCall.name)) return { block: true, reason: "Kasane 只读会话禁止此工具" };
+		if (!this.toolAllowed(toolCall.name))
+			return { block: true, reason: "Kasane read-only session does not allow this tool" };
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
 			return undefined;
@@ -4061,7 +4062,8 @@ export class AgentSession {
 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
 	): Promise<BashResult> {
 		const abortController = new AbortController();
-		if (this.toolFilter && !this.toolAllowed("bash")) throw new Error("Kasane 只读会话禁止 Shell");
+		if (this.toolFilter && !this.toolAllowed("bash"))
+			throw new Error("Kasane read-only session does not allow the shell");
 		this._bashAbortControllers.add(abortController);
 
 		// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)

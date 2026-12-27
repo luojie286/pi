@@ -22,41 +22,41 @@ it("P0-04: waits for settlement through retry, deduplicates and prioritizes abor
 	send({ type: "agent_start" });
 	send({ type: "agent_end", messages: [fauxAssistantMessage("failure", { stopReason: "error" })], willRetry: true });
 	send({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 100, errorMessage: "retry" });
-	expect(label(status)).toBe("重试中");
+	expect(label(status)).toBe("retrying");
 	expect(status.unread).toBe(false);
 	send({ type: "ui_prompt_start" });
-	expect(summary([status])).toBe("0 运行 · 1 待确认");
+	expect(summary([status])).toBe("0 running · 1 waiting");
 	send({ type: "ui_prompt_end" });
 	send({ type: "auto_retry_end", success: true, attempt: 1 });
 	send({ type: "agent_end", messages: [fauxAssistantMessage("success")], willRetry: false });
 	send({ type: "agent_settled", aborted: false });
-	expect(label(status)).toBe("有新结果");
+	expect(label(status)).toBe("new result");
 	const settled = status;
 	send({ type: "agent_settled", aborted: false });
 	expect(status).toBe(settled);
 	send({ type: "agent_start" });
 	send({ type: "agent_settled", aborted: true });
-	expect(label(status)).toBe("已中止");
+	expect(label(status)).toBe("aborted");
 });
 
 it("P0-07/10: isolates custom history, deduplicates by identity and rejects stale generations", async () => {
-	const root = mkdtempSync(join(tmpdir(), "会话 项目 "));
+	const root = mkdtempSync(join(tmpdir(), "session project "));
 	try {
-		const dir = join(root, "未创建", "history");
+		const dir = join(root, "missing", "history");
 		const manager = SessionManager.create(root, dir);
 		const registry = new Registry<Identity>();
 		const first = registry.identify(manager);
 		registry.tabs.set(first.id, first);
-		manager.appendSessionInfo("历史 名称");
+		manager.appendSessionInfo("history name");
 		manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() });
-		manager.appendMessage(fauxAssistantMessage("保存结果"));
+		manager.appendMessage(fauxAssistantMessage("saved result"));
 		const other = SessionManager.create(tmpdir(), dir);
 		other.appendMessage(fauxAssistantMessage("other"));
 		const project = new Project(SessionManager.create(root, dir));
 		const entries = await project.history();
 		expect(entries).toHaveLength(1);
 		const saved = project.open(entries[0]);
-		expect(saved.getSessionName()).toBe("历史 名称");
+		expect(saved.getSessionName()).toBe("history name");
 		expect(saved.buildSessionContext().messages).toHaveLength(2);
 		const next = registry.identify(saved);
 		expect(registry.find(next)).toBe(first);
@@ -77,6 +77,7 @@ it("retains selection during updates, clips wide text and preserves conflicting 
 	expect(availableKeys(new KeybindingsManager({ "app.kasane.toggle": "f7" }), [])).toEqual(["f7"]);
 	const rows = Array.from({ length: 5 }, (_, i) => ({
 		id: String(i),
+		// Wide characters exercise visibleWidth clipping in the panel.
 		title: `中文会话 n${i}`,
 		model: "test",
 		writer: i === 0,
@@ -97,7 +98,7 @@ it("retains selection during updates, clips wide text and preserves conflicting 
 	rows[3].status.waiting = true;
 	const lines = panel.render(30);
 	expect(lines.every((line) => visibleWidth(line) <= 30)).toBe(true);
-	expect(lines.join("")).toContain("待确认");
+	expect(lines.join("")).toContain("waiting");
 	panel.handleInput("\r");
 	expect(actions).toEqual([{ kind: "activate", id: "3" }]);
 });

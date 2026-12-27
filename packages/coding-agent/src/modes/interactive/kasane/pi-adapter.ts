@@ -134,9 +134,9 @@ export class Tab implements Identity {
 		);
 	}
 	impact() {
-		const details = [this.title, `队列 ${this.mode.pendingCount}`];
-		if (this.mode.hasDraft) details.push("未发送草稿");
-		if (this.status.bash) details.push(`Shell ${this.status.bash}`);
+		const details = [this.title, `queue ${this.mode.pendingCount}`];
+		if (this.mode.hasDraft) details.push("unsent draft");
+		if (this.status.bash) details.push(`shell ${this.status.bash}`);
 		details.push(...this.tools.values());
 		return details.join(" · ");
 	}
@@ -154,7 +154,7 @@ export class Tab implements Identity {
 		this.mode.cancelManagedInput(closing);
 		this.session.abortBash();
 		await Promise.all([this.session.abort(), this.shell?.promise]);
-		if (this.session.isBashRunning) throw new Error("Shell 尚未退出，请稍后重试");
+		if (this.session.isBashRunning) throw new Error("Shell is still running, try again later");
 	}
 
 	async dispose() {

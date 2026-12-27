@@ -20,7 +20,7 @@ it("P0-08: a restricted loadout survives reload and refuses tools and direct she
 		session.setActiveToolsByName(["read", "write", "bash"]);
 		await session.reload({ preserveApiProviders: true });
 		expect(session.getCallableToolNames()).toEqual(["read"]);
-		await expect(session.executeBash("echo blocked")).rejects.toThrow("只读");
+		await expect(session.executeBash("echo blocked")).rejects.toThrow("read-only");
 		h.setResponses([
 			fauxAssistantMessage(fauxToolCall("write", { path: file, content: "changed" }), { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
@@ -69,7 +69,7 @@ it("P0-09: reject a busy writer, revoke before grant and respect native exclusio
 	try {
 		policy.join(owner, true);
 		policy.join(target, false);
-		expect(() => policy.transfer(target)).toThrow("空闲");
+		expect(() => policy.transfer(target)).toThrow("idle");
 		expect(a.session.getActiveToolNames()).toContain("write");
 		expect(b.session.getActiveToolNames()).not.toContain("write");
 		busy = false;

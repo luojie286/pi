@@ -22,7 +22,7 @@ const enter = "\r";
 const paste = (value: string) => `\x1b[200~${value}\x1b[201~`;
 
 async function startHost(storage: "memory" | "disk" = "memory") {
-	const cwd = mkdtempSync(join(tmpdir(), "重ね 项目 "));
+	const cwd = mkdtempSync(join(tmpdir(), "kasane project "));
 	vi.stubEnv("PI_CODING_AGENT_DIR", cwd);
 	initTheme("dark");
 	const created: Harness[] = [];
@@ -48,7 +48,7 @@ async function startHost(storage: "memory" | "disk" = "memory") {
 		cwd,
 		agentDir: cwd,
 		sessionManager:
-			storage === "memory" ? SessionManager.inMemory(cwd) : SessionManager.create(cwd, join(cwd, "会话 历史")),
+			storage === "memory" ? SessionManager.inMemory(cwd) : SessionManager.create(cwd, join(cwd, "session history")),
 	});
 	const device = new FakeTerminal();
 	const host = new KasaneHost(first, factory, device);
@@ -121,7 +121,7 @@ it("/resume opens the native picker and only deletes a closed session after conf
 		await openPicker();
 		device.writes = [];
 		send("\x04");
-		await vi.waitFor(() => expect(device.writes.join("")).toContain("该会话仍在使用"));
+		await vi.waitFor(() => expect(device.writes.join("")).toContain("still open"));
 		expect(existsSync(file)).toBe(true);
 		send("\x12", "X", enter);
 		await vi.waitFor(() => expect(created[1].session.sessionName).toContain("X"));
@@ -148,11 +148,11 @@ it("/resume opens the native picker and only deletes a closed session after conf
 it("restores native history once, previews references, and guards direct commands", async () => {
 	const { cwd, created, send, host, active, ready, device, cleanup } = await startHost("disk");
 	try {
-		writeFileSync(join(cwd, "验收 标准.md"), "仅供确认");
-		send(toggle, "f", paste("验收 标准.md"), enter);
+		writeFileSync(join(cwd, "check list.md"), "confirmation only");
+		send(toggle, "f", paste("check list.md"), enter);
 		await ready(1);
 		const second = created[1];
-		expect(second.session.extensionRunner.getUIContext().getEditorText()).toContain('@"验收 标准.md"');
+		expect(second.session.extensionRunner.getUIContext().getEditorText()).toContain('@"check list.md"');
 		expect(second.faux.state.callCount).toBe(0);
 		const shell = vi.spyOn(second.session, "executeBash");
 		const editor = second.session.extensionRunner.getUIContext();
@@ -163,26 +163,26 @@ it("restores native history once, previews references, and guards direct command
 		expect(shell).not.toHaveBeenCalled();
 		expect(host.rows()).toHaveLength(2);
 		expect(second.faux.state.callCount).toBe(0);
-		second.setResponses([fauxAssistantMessage("验证结果")]);
+		second.setResponses([fauxAssistantMessage("verification result")]);
 		send(paste("verify"), enter);
 		await vi.waitFor(() => expect(active()?.status.lastResult).toBe("ok"));
-		second.session.setSessionName("历史 验证");
+		second.session.setSessionName("history check");
 		send(toggle, "d");
 		await vi.waitFor(() => expect(host.rows()).toHaveLength(1));
 		for (let i = 0; i < 2; i++) {
 			device.writes = [];
 			send(toggle, "h");
-			await vi.waitFor(() => expect(device.writes.join("")).toContain("本项目历史"));
+			await vi.waitFor(() => expect(device.writes.join("")).toContain("project history"));
 			send(enter, enter);
 			await ready(2);
-			expect(active()?.title).toBe("历史 验证");
+			expect(active()?.title).toBe("history check");
 			expect(active()?.status.runOpen).toBe(false);
 			expect(created).toHaveLength(3);
 			expect(created[2].faux.state.callCount).toBe(0);
 			const messages = created[2].sessionManager.buildSessionContext().messages;
 			expect(messages.filter((m) => m.role === "user" || m.role === "assistant").map(getMessageText)).toEqual([
 				"verify",
-				"验证结果",
+				"verification result",
 			]);
 			send(toggle, up, enter);
 			await ready(0);
@@ -224,6 +224,7 @@ it("P0-02: restores the scrolled transcript and insertion point after a narrower
 		await a.session.prompt("long answer");
 		await vi.waitFor(() => expect(device.writes.join("")).toContain("ROW-47-END"));
 		device.writes = [];
+		// Wide characters make the insertion point differ from its cell column.
 		send(paste("草稿"), "\x1b[D", "\x1b[1;5H");
 		await vi.waitFor(() => expect(device.writes.join("")).toContain("ROW-0-END"));
 		send(toggle, "n", enter);
@@ -235,6 +236,7 @@ it("P0-02: restores the scrolled transcript and insertion point after a narrower
 		await ready(0);
 		expect(device.writes.join("")).toContain("ROW-0-END");
 		expect(device.writes.join("")).not.toContain("ROW-47-END");
+		// The insertion point must come back as a character index, not a column.
 		send("中");
 		expect(a.session.extensionRunner.getUIContext().getEditorText()).toBe("草中稿");
 	} finally {
@@ -255,10 +257,10 @@ it("runs independent full-screen views with a single input owner and cancels dia
 		]);
 		send(paste("first"), enter);
 		await vi.waitFor(() => expect(active()?.status.runOpen).toBe(true));
-		send(paste("未发送草稿"), toggle, "n", paste("验证 B"), enter);
+		send(paste("unsent draft"), toggle, "n", paste("check B"), enter);
 		await ready(1);
 		const b = created[1];
-		expect(b.session.sessionName).toBe("验证 B");
+		expect(b.session.sessionName).toBe("check B");
 		expect(b.faux.state.callCount).toBe(0);
 		expect(b.session.getActiveToolNames()).not.toContain("write");
 		b.setResponses([fauxAssistantMessage("result-B")]);
@@ -275,7 +277,7 @@ it("runs independent full-screen views with a single input owner and cancels dia
 		await ready(0);
 		send("\x1b");
 		expect(await confirmation).toBe(false);
-		expect(ui.getEditorText()).toBe("未发送草稿");
+		expect(ui.getEditorText()).toBe("unsent draft");
 		send(toggle, down, enter);
 		await ready(1);
 		device.writes = [];

@@ -101,13 +101,14 @@ export class Panel implements Component {
 			return;
 		}
 		if (id && keys.matches(data, "tui.select.confirm")) return dispatch({ kind: "activate", id });
-		if (keys.matches(data, "app.kasane.search")) this.begin("search", "查找", this.filter);
+		if (keys.matches(data, "app.kasane.search")) this.begin("search", "search", this.filter);
 		else if (!history) {
-			if (keys.matches(data, "app.kasane.create")) this.begin("create", "新会话");
+			if (keys.matches(data, "app.kasane.create")) this.begin("create", "new session");
 			else if (keys.matches(data, "app.kasane.history")) dispatch({ kind: "history" });
-			else if (keys.matches(data, "app.kasane.document")) this.begin("document", "新会话引用项目文件");
+			else if (keys.matches(data, "app.kasane.document"))
+				this.begin("document", "new session referencing a project file");
 			else if (id) {
-				if (keys.matches(data, "app.kasane.rename")) this.begin("rename", "重命名", rows[index].title);
+				if (keys.matches(data, "app.kasane.rename")) this.begin("rename", "rename", rows[index].title);
 				else if (keys.matches(data, "app.kasane.abort")) dispatch({ kind: "abort", id });
 				else if (keys.matches(data, "app.kasane.close")) dispatch({ kind: "close", id });
 				else if (keys.matches(data, "app.kasane.writer")) dispatch({ kind: "writer", id });
@@ -130,9 +131,9 @@ export class Panel implements Component {
 		const line = (s: string) => ` ${truncateToWidth(s, w)}`;
 		if (this.confirmation)
 			return [
-				line(theme.fg("warning", "Kasane · 操作确认")),
+				line(theme.fg("warning", "Kasane · confirm")),
 				...wrapTextWithAnsi(clean(this.confirmation.message), w).map(line),
-				line(`${key("app.kasane.accept")} 确认 · Esc 取消`),
+				line(`${key("app.kasane.accept")} confirm · Esc cancel`),
 			];
 		const all = this.options.rows();
 		const rows = this.filtered();
@@ -143,15 +144,15 @@ export class Panel implements Component {
 					"accent",
 					theme.bold(
 						history
-							? "Kasane · 本项目历史"
-							: `Kasane · ${all.length} 会话 · ${summary(all.map((r) => r.status))}`,
+							? "Kasane · project history"
+							: `Kasane · ${all.length} sessions · ${summary(all.map((r) => r.status))}`,
 					),
 				),
 			),
 			line(
 				history
-					? `共 ${rows.length} 条 · 改名或删除请用 /resume`
-					: `写入权  ${clean(owner?.title ?? "未分配")}${this.filter ? `   查找  ${this.filter}` : ""}`,
+					? `${rows.length} total · rename or delete with /resume`
+					: `writer  ${clean(owner?.title ?? "none")}${this.filter ? `   search  ${this.filter}` : ""}`,
 			),
 		];
 		const count = Math.max(1, Math.floor(this.options.height() * 0.9) - 6);
@@ -167,15 +168,15 @@ export class Panel implements Component {
 			if (details) text += ` ${column(row.status.activity, details - 1)}`;
 			lines.push(line(row.id === this.selection ? theme.inverse(text) : text));
 		}
-		if (!rows.length) lines.push(line("没有匹配的会话"));
+		if (!rows.length) lines.push(line("No matching sessions"));
 		lines.push(line(theme.fg("dim", "─".repeat(w))));
 		if (this.entry) lines.push(...this.entry.input.render(w).map(line));
 		else {
-			lines.push(line(`↑↓ 选择 · Enter 打开 · ${key("app.kasane.search")} 查找 · Esc 返回`));
+			lines.push(line(`↑↓ select · Enter open · ${key("app.kasane.search")} search · Esc back`));
 			if (!history)
 				lines.push(
 					...wrapTextWithAnsi(
-						`${key("app.kasane.create")} 新建  ${key("app.kasane.rename")} 改名  ${key("app.kasane.history")} 历史  ${key("app.kasane.document")} 引用文件  ${key("app.kasane.writer")} 写入权  ${key("app.kasane.abort")} 中止  ${key("app.kasane.close")} 关闭`,
+						`${key("app.kasane.create")} new  ${key("app.kasane.rename")} rename  ${key("app.kasane.history")} history  ${key("app.kasane.document")} reference file  ${key("app.kasane.writer")} writer  ${key("app.kasane.abort")} abort  ${key("app.kasane.close")} close`,
 						w,
 					).map(line),
 				);

@@ -25,7 +25,7 @@ export function initialStatus(): Status {
 		unread: false,
 		attempt: "none",
 		lastResult: "none",
-		activity: "启动",
+		activity: "starting",
 		updated: Date.now(),
 	};
 }
@@ -40,7 +40,7 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 	// Ignore token deltas: even allocating a new row on every chunk is unnecessary.
 	switch (event.type) {
 		case "ready":
-			return { ...state, phase: "ready", activity: "已就绪", updated: now };
+			return { ...state, phase: "ready", activity: "ready", updated: now };
 		case "agent_start":
 			return {
 				...state,
@@ -48,7 +48,7 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 				attempt: "none",
 				lastResult: "none",
 				unread: false,
-				activity: "生成中",
+				activity: "generating",
 				updated: now,
 			};
 		case "tool_execution_start":
@@ -59,7 +59,7 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 			return { ...state, attempt: reason === "aborted" ? "aborted" : reason === "error" ? "error" : "ok" };
 		}
 		case "auto_retry_start":
-			return { ...state, retrying: true, runOpen: true, activity: "等待重试", updated: now };
+			return { ...state, retrying: true, runOpen: true, activity: "waiting to retry", updated: now };
 		case "auto_retry_end":
 			return { ...state, retrying: false };
 		case "compaction_start":
@@ -67,7 +67,7 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 		case "compaction_end":
 			return { ...state, compacting: false, updated: now };
 		case "ui_prompt_start":
-			return { ...state, waiting: true, activity: "等待输入", updated: now };
+			return { ...state, waiting: true, activity: "waiting for input", updated: now };
 		case "ui_prompt_end":
 			return { ...state, waiting: false, updated: now };
 		case "shell":
@@ -75,7 +75,7 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 				...state,
 				bash: event.command,
 				lastResult: event.result ?? "none",
-				activity: event.command ?? "Shell 结束",
+				activity: event.command ?? "shell finished",
 				updated: now,
 				unread: event.command ? false : background,
 			};
@@ -97,7 +97,7 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 				lastResult,
 				unread: background,
 				updated: now,
-				activity: lastResult === "ok" ? "已完成" : lastResult === "error" ? "失败" : "中止",
+				activity: lastResult === "ok" ? "done" : lastResult === "error" ? "failed" : "aborted",
 			};
 		}
 		default:
@@ -106,16 +106,16 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 }
 
 export function label(s: Status) {
-	if (s.phase === "faulted") return "异常";
-	if (s.phase === "closing") return "关闭中";
-	if (s.waiting) return "待确认";
-	if (s.phase === "opening") return "启动中";
-	if (s.retrying) return "重试中";
-	if (s.compacting) return "整理上下文";
-	if (s.runOpen || s.bash) return "运行中";
-	if (s.lastResult === "error") return "本轮失败";
-	if (s.lastResult === "aborted") return "已中止";
-	return s.unread ? "有新结果" : "空闲";
+	if (s.phase === "faulted") return "faulted";
+	if (s.phase === "closing") return "closing";
+	if (s.waiting) return "waiting";
+	if (s.phase === "opening") return "opening";
+	if (s.retrying) return "retrying";
+	if (s.compacting) return "compacting";
+	if (s.runOpen || s.bash) return "running";
+	if (s.lastResult === "error") return "failed";
+	if (s.lastResult === "aborted") return "aborted";
+	return s.unread ? "new result" : "idle";
 }
 
 export function summary(states: Status[]) {
@@ -127,5 +127,5 @@ export function summary(states: Status[]) {
 		else if (s.runOpen || s.bash || s.compacting || s.retrying) running++;
 		if (s.unread) unread++;
 	}
-	return `${running} 运行 · ${waiting} 待确认${unread ? ` · ${unread} 未读` : ""}`;
+	return `${running} running · ${waiting} waiting${unread ? ` · ${unread} unread` : ""}`;
 }
