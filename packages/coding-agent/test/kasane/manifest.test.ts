@@ -2,10 +2,32 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, w
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { checkSessionAvailability, ManifestStore } from "../../src/modes/interactive/kasane/manifest.ts";
 import { canonical } from "../../src/modes/interactive/kasane/registry.ts";
+
+const renameGate = {
+	target: "",
+	hold: undefined as Promise<void> | undefined,
+	entered: undefined as (() => void) | undefined,
+};
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		rename: async (from: Parameters<typeof actual.rename>[0], to: Parameters<typeof actual.rename>[0]) => {
+			if (renameGate.target && String(to) === renameGate.target && renameGate.hold) {
+				const hold = renameGate.hold;
+				renameGate.hold = undefined;
+				renameGate.entered?.();
+				await hold;
+			}
+			return actual.rename(from, to);
+		},
+	};
+});
 
 function setup() {
 	const base = mkdtempSync(join(tmpdir(), "kasane manifest "));
@@ -227,6 +249,41 @@ it("does not overwrite local mutations that happen while a background load() is 
 			"Third",
 		]);
 	} finally {
+		s.cleanup();
+	}
+});
+
+it("does not overwrite a local mutation whose persist is still writing when load() starts", async () => {
+	const s = setup();
+	const release = Promise.withResolvers<void>();
+	try {
+		const store = new ManifestStore(s.root, { agentDir: s.agentDir });
+		const file = savedSession(s.root, s.sessionDir, "hello").getSessionFile()!;
+		await store.add({ sessionFile: file, title: "Old Title" });
+
+		const entered = Promise.withResolvers<void>();
+		renameGate.target = store.path;
+		renameGate.entered = () => entered.resolve();
+		renameGate.hold = release.promise;
+
+		const renaming = store.rename(file, "New Title");
+		await entered.promise;
+		// Memory and revision already reflect New Title, but disk still has Old Title.
+		expect(store.entries[0].title).toBe("New Title");
+		expect(JSON.parse(readFileSync(store.path, "utf8")).entries[0].title).toBe("Old Title");
+
+		const loading = store.load();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		release.resolve();
+		await Promise.all([renaming, loading]);
+
+		expect(store.entries[0].title).toBe("New Title");
+		expect(JSON.parse(readFileSync(store.path, "utf8")).entries[0].title).toBe("New Title");
+	} finally {
+		renameGate.target = "";
+		renameGate.hold = undefined;
+		renameGate.entered = undefined;
+		release.resolve();
 		s.cleanup();
 	}
 });

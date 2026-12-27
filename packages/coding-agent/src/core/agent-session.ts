@@ -4111,14 +4111,19 @@ export class AgentSession {
 	 * @param options.id Optional identifier included in bash execution update events
 	 * @param options.operations Custom BashOperations for remote execution
 	 */
+	/** Throw when the active Kasane tool filter forbids the shell. Also gates user_bash before extensions run. */
+	assertShellAllowed(): void {
+		if (this.toolFilter && !this.toolAllowed("bash"))
+			throw new Error("Kasane read-only session does not allow the shell");
+	}
+
 	async executeBash(
 		command: string,
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
 	): Promise<BashResult> {
 		const abortController = new AbortController();
-		if (this.toolFilter && !this.toolAllowed("bash"))
-			throw new Error("Kasane read-only session does not allow the shell");
+		this.assertShellAllowed();
 		this._bashAbortControllers.add(abortController);
 
 		// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)

@@ -45,6 +45,22 @@ it("routes input and output to the owner and rolls back a failed handoff", () =>
 	expect(device.writes).toEqual(["kept"]);
 });
 
+it("still runs the route callback when the owner view input has been cleared by stop()", () => {
+	const device = new RecordingTerminal();
+	const routed: string[] = [];
+	const gate = new TerminalGate(device, (data) => {
+		routed.push(data);
+		return true;
+	});
+	gate.start();
+	const view = gate.createView();
+	gate.handoff(view, noop, () => view.start(() => {}, noop), noop);
+	// Simulate InteractiveMode.stop() clearing TerminalView.input during shutdown.
+	view.stop();
+	device.input?.("\x03");
+	expect(routed).toEqual(["\x03"]);
+});
+
 it("suspends the gate for an external editor and refuses other handoffs until it returns", async () => {
 	const device = new RecordingTerminal();
 	const gate = new TerminalGate(device, () => false);

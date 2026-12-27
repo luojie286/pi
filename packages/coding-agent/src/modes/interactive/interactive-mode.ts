@@ -7341,6 +7341,15 @@ export class InteractiveMode {
 	}
 
 	private async handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
+		// Reject read-only shells before user_bash extensions can execute and return their own result.
+		try {
+			this.session.assertShellAllowed();
+		} catch (error) {
+			this.options.managed?.shellResult("error");
+			this.showError(error instanceof Error ? error.message : String(error));
+			return;
+		}
+
 		const extensionRunner = this.session.extensionRunner;
 
 		// Emit user_bash event to let extensions intercept

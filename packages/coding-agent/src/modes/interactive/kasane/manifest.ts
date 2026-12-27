@@ -149,17 +149,19 @@ export class ManifestStore {
 	/** Read the manifest from disk, validating root and schema and marking unavailable entries. */
 	load(): Promise<ManifestEntry[]> {
 		if (!this.loading) {
-			const startRevision = this.revision;
-			this.loading = this.readFromDisk()
-				.then((items) => {
-					// Local add/remove/rename during the read are newer than this snapshot.
-					if (this.revision === startRevision) this.items = items;
-					this.loaded = true;
-					return this.entries;
-				})
-				.finally(() => {
-					this.loading = undefined;
-				});
+			this.loading = (async () => {
+				// Drain queued local writes before reading so load() never observes an older on-disk
+				// snapshot while the in-memory revision already reflects those writes.
+				await this.saving;
+				const startRevision = this.revision;
+				const items = await this.readFromDisk();
+				// Local add/remove/rename during the read are newer than this snapshot.
+				if (this.revision === startRevision) this.items = items;
+				this.loaded = true;
+				return this.entries;
+			})().finally(() => {
+				this.loading = undefined;
+			});
 		}
 		return this.loading;
 	}
@@ -196,6 +198,7 @@ export class ManifestStore {
 			await this.persist();
 		} catch (error) {
 			this.items = this.items.filter((item) => item !== entry);
+			this.revision++;
 			throw error;
 		}
 		return { ...entry };
@@ -212,6 +215,7 @@ export class ManifestStore {
 			await this.persist();
 		} catch (error) {
 			if (removed) this.items.splice(index, 0, removed);
+			this.revision++;
 			throw error;
 		}
 		return true;
@@ -231,6 +235,7 @@ export class ManifestStore {
 			await this.persist();
 		} catch (error) {
 			entry.title = previous;
+			this.revision++;
 			throw error;
 		}
 		return { ...entry };

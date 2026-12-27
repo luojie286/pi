@@ -32,6 +32,11 @@
 - Fixed the bash tool returning no output, with a footer like `[Showing lines 3-2 of 2]`, when the output ends in one line longer than about 100KB, such as a `grep` match in a minified file; it now shows the end of that line ([#12062](https://github.com/earendil-works/pi/issues/12062))
 - Fixed provider errors reading "Connection closed." not triggering automatic retries ([#12064](https://github.com/earendil-works/pi/issues/12064))
 - Fixed Alt+V screenshot paste and other modified keys in Windows Terminal when starting Kasane or switching sessions.
+- Fixed `/resume` in Kasane allowing deletion, rename or reopening of a session file while its runtime is still closing after being removed or replaced.
+- Fixed quitting in Kasane becoming impossible to retry from the keyboard after session cleanup timed out; quitting now resumes automatically if late cleanup finishes, and `Ctrl+D` retries while `Ctrl+C` force-quits after a timeout.
+- Fixed a concurrent Kasane manifest `load()` overwriting local add/remove/rename changes whose disk write had not finished yet.
+- Fixed Kasane read-only sessions running `!` commands handled by `user_bash` extensions and keeping read-only tools blocked after removing the current item from the list.
+- Fixed CLI `--api-key` being lost in Kasane sessions opened after startup (`/new`, `/resume`, `/clone`, `/fork`).
 
 ## [1.5.2] - 2026-11-10
 

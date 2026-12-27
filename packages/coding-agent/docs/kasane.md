@@ -34,9 +34,9 @@ Use F6 or `/kasane` to open the panel, even while a response is streaming. Confl
 | / | Filter by manager title. Enter ends text input. |
 | A | Add an existing session: opens a project-only session picker (sessions with conversation only, `All` scope disabled), then prompts for a manager title. Pressing Enter with an empty input uses the suggested placeholder title. Adding does not start the runtime. |
 | R | Rename the manager title only. Does not touch `sessionName` or the session file. |
-| W | Toggle manual read-only mode for that item (`R` marker). Default is off. On: only built-in `read`, `find`, `grep`, `ls` tools are allowed and direct `!` shell is blocked. Off: normal tools, still subject to file/shell locks. Can be toggled before starting an item. |
+| W | Toggle manual read-only mode for that item (`R` marker). Default is off. On: only built-in `read`, `find`, `grep`, `ls` tools are allowed and direct `!` shell is blocked (checked before `user_bash` extensions can run it). Off: normal tools, still subject to file/shell locks. Can be toggled before starting an item. |
 | X | Interrupt like native Esc: clears the session's queued messages and restores them into that session's editor, aborts the current turn or shell, and keeps the item in the list. |
-| M, Delete | Remove from the list (interrupting first if running). Non-current item: its runtime is destroyed. Current item: you stay in that session, which becomes an ordinary unmanaged session. The session file is never deleted, so it remains visible and deletable in `/resume`. |
+| M, Delete | Remove from the list (interrupting first if running). Non-current item: its runtime is destroyed. Current item: you stay in that session as an ordinary unmanaged session with its read-only filter cleared (if it was read-only). The session file is never deleted, so it remains visible in `/resume` (and deletable there once it is no longer open). |
 | Esc | Close the panel and return to the current session. |
 
 Rows show manager title, status, model, whether current (`*` marker), manual read-only (`R` marker) and unread result (`+` marker, shown when not read-only).
@@ -50,12 +50,14 @@ Status labels: `not started`, `starting`, `idle`, `running`, `waiting`, `retryin
   - Only sessions of this project are shown (`Current Folder` only; `All` scope cannot be toggled on).
   - Selecting a session never interrupts listed sessions running in the background. If the selected file is already listed, Kasane starts/activates that listed item; otherwise it opens as a foreground temporary session, replacing the previous temporary session. It is never added to the list automatically.
   - `Ctrl+R` edits `sessionName` (including for listed sessions); the manager title in the panel stays unchanged.
-  - `Ctrl+D` cannot delete a session whose runtime is currently open in Kasane. Unstarted listed files can be deleted; their entries then show as `unavailable` until removed with `M`.
+  - `Ctrl+D` cannot delete a session whose runtime is currently open or still closing in Kasane (including runtimes removed from the list with `M` whose cleanup has not finished), and `Ctrl+R` / selecting such a closing file waits until it closes instead of writing to or reopening the file concurrently. Unstarted listed files can be deleted; their entries then show as `unavailable` until removed with `M`.
 - `/clone` and `/fork` work without replacing or interrupting the current session and **never add the result to the list automatically**:
   - `/clone` clones the current branch into a new session file and opens it as a foreground temporary session. If the current session is a listed entry, its runtime stays alive in the background (and the clone's manager title starts empty, independent of the original manager title).
   - `/fork` opens the native user-message selector. Choosing a message branches before that message into a new session, opens it as a foreground temporary session, and prefills its text in the editor.
   - To manage a clone or fork, add it later with `A`. `/import` and extension `newSession`/`fork`/`switchSession` calls that replace the active session remain rejected.
 - Quit Pi with native `/quit` or `Ctrl+D` in an empty editor. If any session has a running turn or unsent draft, Kasane asks for confirmation once (`Y` to confirm, Esc to cancel); otherwise Pi quits immediately. Signal-triggered shutdown quits without prompting. `/kasane new` and `/kasane quit` have been removed.
+  - If runtime cleanup takes more than 10 seconds during quit, Kasane warns and re-enables exit keys instead of trapping input. If the slow cleanup finishes afterwards, quitting continues and finishes automatically. You can also press `Ctrl+D` to retry quitting immediately, or `Ctrl+C` (after a timeout) to force-quit without waiting for stuck cleanup.
+- A `--api-key` given on startup is kept in memory and applied to every later Kasane runtime (`/new`, `/resume`, `/clone`, `/fork`) for that provider; it is never written to `auth.json`.
 
 ## File and shell locks
 
@@ -63,7 +65,7 @@ Kasane does not use a global single writer. Every session keeps its `write`, `ed
 
 - `write` and `edit` acquire a per-file lock before executing and release it after execution finishes or fails. Lock keys are normalized absolute paths (`realpath` on the nearest existing ancestor, lowercased on Windows). Waiting is FIFO, abortable via the turn's abort signal (Esc or `X`), and times out after 60 seconds by default; timeout errors are returned to the model as tool errors. While waiting, the item's status shows `file lock: <path>`.
 - Multi-file lock callers acquire locks in sorted, deduplicated normalized-path order to avoid AB-BA deadlocks. Never hold a shell lock while acquiring file locks or vice versa.
-- `bash` and `powershell` tools (and direct `!` shell execution) acquire a project-level shell lock: only one shell runs per project at a time. Other shell calls queue FIFO, are abortable and have a timeout, with status `shell lock`.
+- `bash` and `powershell` tools (and direct `!` shell execution through `executeBash`) acquire a project-level shell lock: only one shell runs per project at a time. Other shell calls queue FIFO, are abortable and have a timeout, with status `shell lock`. An extension handling `user_bash` that returns custom `operations` goes through `executeBash` and takes the shell lock too; an extension that executes the command itself and returns a complete `result` has already run it, so lock coordination for that execution belongs to the extension.
 - Lock waiting never blocks input or rendering of other sessions. Temporary foreground sessions also take part in file and shell locks.
 
 Use `/resume` Ctrl+D on closed history entries to delete session files; Pi tries `trash` first and permanently deletes when `trash` is unavailable. Pi saves conversations in its usual history directory. Kasane does not copy credentials, change session formats or replay requests.

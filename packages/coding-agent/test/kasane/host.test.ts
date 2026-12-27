@@ -49,6 +49,8 @@ async function startHost(
 		storage?: "memory" | "disk";
 		firstSessionFrom?: (env: { cwd: string; sessionDir: string }) => SessionManager;
 		prepare?: (env: { cwd: string; sessionDir: string }) => Promise<void> | void;
+		closeTimeoutMs?: number;
+		extensionFactories?: NonNullable<Parameters<typeof createHarness>[0]>["extensionFactories"];
 	} = {},
 ) {
 	const cwd = mkdtempSync(join(tmpdir(), "kasane project "));
@@ -64,6 +66,7 @@ async function startHost(
 			sessionManager,
 			provider: `host-${created.length}`,
 			settings: { quietStartup: true, retry: { enabled: true, maxRetries: 2, baseDelayMs: 200 } },
+			...(options.extensionFactories ? { extensionFactories: options.extensionFactories } : {}),
 		});
 		created.push(harness);
 		const { session, settingsManager } = harness;
@@ -85,7 +88,9 @@ async function startHost(
 			(options.storage === "disk" ? SessionManager.create(cwd, sessionDir) : SessionManager.inMemory(cwd)),
 	});
 	const device = new FakeTerminal();
-	const host = new KasaneHost(first, factory, device);
+	const host = new KasaneHost(first, factory, device, {
+		...(options.closeTimeoutMs !== undefined ? { closeTimeoutMs: options.closeTimeoutMs } : {}),
+	});
 	const send = (...keys: string[]) => {
 		for (const key of keys) device.input?.(key);
 	};
@@ -849,6 +854,178 @@ it("quits via native /quit or Ctrl+D, confirming once when any session is busy o
 		await busyHost.cleanup();
 	}
 }, 30000);
+
+it("blocks deleting and reopening a manifest session whose runtime is still closing", async () => {
+	let closingFile = "";
+	const baseTime = Date.now() - 120_000;
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const keep = writeSeedSession(cwd, sessionDir, "keep a prompt", undefined, baseTime);
+			const closing = writeSeedSession(cwd, sessionDir, "closing b unique prompt", undefined, baseTime + 60_000);
+			closingFile = closing.getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: keep.getSessionFile()!, title: "Keep A" });
+			await store.add({ sessionFile: closingFile, title: "Closing B" });
+		},
+	});
+	try {
+		s.openRow("Closing B");
+		await s.ready(1);
+		s.openRow("Keep A");
+		await s.ready(2);
+
+		// Slow down the first abort during closing so the closing state window is observable.
+		vi.spyOn(s.created[1].session, "abort").mockImplementationOnce(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 700));
+		});
+
+		s.selectRow("Closing B");
+		s.send("m"); // remove background entry; runtime enters closing and is disposed asynchronously
+		await vi.waitFor(() => expect(s.rowByTitle("Closing B")).toBeUndefined());
+		s.send(esc);
+
+		// /resume must refuse to delete the file while its closing runtime still owns it.
+		s.device.writes = [];
+		s.send(paste("/resume"), enter);
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("closing b unique prompt"));
+		await s.settle();
+		s.device.writes = [];
+		s.send("\x04"); // first item is Closing B (newest)
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("open in Kasane"));
+		expect(existsSync(closingFile)).toBe(true);
+
+		// Selecting it in /resume must not open a second runtime for the closing file either.
+		const countBefore = s.created.length;
+		s.send(enter);
+		await s.settle();
+		expect(s.created).toHaveLength(countBefore);
+		expect(s.host.foregroundSessionId).toBe(s.created[2].session.sessionId);
+		s.send(esc);
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
+it("continues a timed-out quit automatically when late cleanup finishes", async () => {
+	const s = await startHost({ storage: "disk", closeTimeoutMs: 80 });
+	try {
+		vi.spyOn(s.created[0].session, "abort").mockImplementationOnce(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 350));
+		});
+		let exited = false;
+		void s.run.then(() => {
+			exited = true;
+		});
+
+		await s.host.quit();
+		expect(exited).toBe(false);
+
+		// Without any further key press, late disposal completion finishes the quit.
+		await vi.waitFor(() => expect(exited).toBe(true), { timeout: 3000, interval: 20 });
+	} finally {
+		await s.cleanup();
+	}
+}, 15000);
+
+it("allows retrying quit with Ctrl+D and forcing quit with Ctrl+C after a cleanup timeout", async () => {
+	const s = await startHost({ storage: "disk", closeTimeoutMs: 60 });
+	try {
+		vi.spyOn(s.created[0].session, "abort").mockImplementation(() => new Promise<void>(() => {}));
+		let exited = false;
+		void s.run.then(() => {
+			exited = true;
+		});
+
+		await s.host.quit();
+		await s.settle();
+		expect(exited).toBe(false);
+
+		// Ctrl+D starts another quit attempt; while it is running Ctrl+C forces exit.
+		s.device.writes = [];
+		s.send("\x04");
+		await s.settle();
+		s.send("\x03");
+		await vi.waitFor(() => expect(exited).toBe(true), { timeout: 2000, interval: 10 });
+	} finally {
+		await s.cleanup();
+	}
+}, 15000);
+
+it("clears the read-only tool filter when removing the current listed session with M", async () => {
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const file = writeSeedSession(cwd, sessionDir, "removable readonly").getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: file, title: "RO Remove" });
+		},
+	});
+	try {
+		s.openRow("RO Remove");
+		await s.ready(1);
+		const live = s.created[1];
+
+		s.selectRow("RO Remove");
+		s.send("w");
+		expect(live.session.getActiveToolNames()).not.toContain("write");
+
+		s.send("m");
+		await vi.waitFor(() => expect(s.host.rows()).toHaveLength(0));
+		expect(s.host.foregroundSessionId).toBe(live.session.sessionId);
+		expect(live.session.getActiveToolNames()).toContain("write");
+		expect(live.session.getActiveToolNames()).toContain("bash");
+	} finally {
+		await s.cleanup();
+	}
+}, 15000);
+
+it("rejects ! commands before user_bash extensions can run them in a read-only session", async () => {
+	const userBashCalls: string[] = [];
+	const s = await startHost({
+		storage: "disk",
+		extensionFactories: [
+			(pi) => {
+				pi.on("user_bash", async (event) => {
+					userBashCalls.push(event.command);
+					return { result: { output: "handled by extension", exitCode: 0, cancelled: false, truncated: false } };
+				});
+			},
+		],
+		prepare: async ({ cwd, sessionDir }) => {
+			const file = writeSeedSession(cwd, sessionDir, "bash readonly").getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: file, title: "Bash RO" });
+		},
+	});
+	try {
+		s.openRow("Bash RO");
+		await s.ready(1);
+		const live = s.created[1];
+
+		s.selectRow("Bash RO");
+		s.send("w");
+		expect(live.session.getActiveToolNames()).not.toContain("bash");
+		s.send(esc);
+
+		s.device.writes = [];
+		s.send(paste("!echo blocked-by-readonly"), enter);
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("does not allow the shell"));
+		expect(userBashCalls).toEqual([]);
+		expect(live.session.isBashRunning).toBe(false);
+
+		// Turning read-only off releases the command path and lets the extension handle it normally.
+		s.selectRow("Bash RO");
+		s.send("w");
+		s.send(esc);
+		s.device.writes = [];
+		s.send(paste("!echo allowed-by-extension"), enter);
+		await vi.waitFor(() => expect(userBashCalls).toEqual(["echo allowed-by-extension"]));
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("handled by extension"));
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
 
 it("switches repeatedly across started manifest entries with one terminal owner and no leaked listeners or timers", async () => {
 	const listeners = () =>

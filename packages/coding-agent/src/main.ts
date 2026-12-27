@@ -792,6 +792,9 @@ export async function main(args: string[], options?: MainOptions) {
 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
 	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
 	const managed = shouldUseKasane(appMode, parsed.tuiMode);
+	// Each runtime owns an independent ModelRuntime with in-memory RuntimeCredentials overrides.
+	// Keep the validated CLI --api-key so Kasane child runtimes can use the same startup credential.
+	let cliRuntimeApiKey: { provider: string; key: string } | undefined;
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -897,7 +900,11 @@ export async function main(args: string[], options?: MainOptions) {
 				});
 			} else {
 				await modelRuntime.setRuntimeApiKey(sessionOptions.model.provider, parsed.apiKey);
+				cliRuntimeApiKey = { provider: sessionOptions.model.provider, key: parsed.apiKey };
 			}
+		}
+		if (child && cliRuntimeApiKey) {
+			await modelRuntime.setRuntimeApiKey(cliRuntimeApiKey.provider, cliRuntimeApiKey.key);
 		}
 
 		const created = await createAgentSessionFromServices({

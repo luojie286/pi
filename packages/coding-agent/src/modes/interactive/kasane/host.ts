@@ -42,16 +42,13 @@ export function availableKeys(keys: KeybindingsManager, extensions: KeyId[]) {
 
 // Covers tool cancellation, extension teardown and credential flushes. A timeout
 // never implies the process stopped.
-async function bounded(operation: Promise<void>) {
+async function bounded(operation: Promise<void>, ms = 10_000) {
 	let timer: NodeJS.Timeout | undefined;
 	try {
 		await Promise.race([
 			operation,
 			new Promise<never>((_, reject) => {
-				timer = setTimeout(
-					() => reject(new Error("The operation did not finish in time. Try closing again")),
-					10000,
-				);
+				timer = setTimeout(() => reject(new Error("The operation did not finish in time. Try closing again")), ms);
 			}),
 		]);
 	} finally {
@@ -103,6 +100,10 @@ export class KasaneHost {
 	private readonly device: Terminal;
 	private overlay?: { panel: Panel; handle: OverlayHandle };
 	private quitting = false;
+	private quitRequested = false;
+	private quitFinished = false;
+	private quitTimedOut = false;
+	private readonly closeTimeoutMs: number;
 	private refreshTimer?: NodeJS.Timeout;
 	private readonly queue: Array<() => void> = [];
 	private dispatching = false;
@@ -112,9 +113,11 @@ export class KasaneHost {
 		first: AgentSessionRuntime,
 		factory: CreateAgentSessionRuntimeFactory,
 		device: Terminal = new ProcessTerminal(),
+		options: { closeTimeoutMs?: number } = {},
 	) {
 		this.first = first;
 		this.factory = factory;
+		this.closeTimeoutMs = options.closeTimeoutMs ?? 10_000;
 		this.project = new Project(first.session.sessionManager);
 		this.agentDir = first.services.agentDir;
 		this.manifest = new ManifestStore(this.project.cwd, { agentDir: this.agentDir });
@@ -184,8 +187,18 @@ export class KasaneHost {
 	}
 
 	private route(data: string) {
+		if (this.quitting) {
+			if (this.quitTimedOut && this.keys.matches(data, "app.clear")) this.forceQuit();
+			return true;
+		}
 		const tab = this.registry.active;
-		if (!tab || this.quitting) return true;
+		if (!tab) return true;
+		if (tab.status.phase === "closing") {
+			// Closing after a timed-out quit: keep exit keys working instead of swallowing all input.
+			if (this.keys.matches(data, "app.exit")) void this.quit();
+			else if (this.quitTimedOut && this.keys.matches(data, "app.clear")) this.forceQuit();
+			return true;
+		}
 		const paste = data.startsWith("\x1b[200~");
 		if (!paste && isKeyRelease(data)) return !!this.overlay;
 		if (
@@ -202,7 +215,7 @@ export class KasaneHost {
 			this.registry.active?.mode.refreshView();
 			return true;
 		}
-		return tab.status.phase === "closing";
+		return false;
 	}
 
 	private attach(
@@ -222,22 +235,25 @@ export class KasaneHost {
 			forkEntry: (entryId, selectedText) => this.dispatch(() => this.forkEntry(tab, entryId, selectedText)),
 			deleteBlockReason: (path) => {
 				const file = canonical(path);
-				if (this.tabForFile(file) || this.openingFiles.has(file)) {
-					return "This session is open in Kasane. Switch away or remove it from the manager first";
+				// Include closing runtimes: their SessionManager still owns the file until dispose() finishes.
+				if (this.knownTabForFile(file) || this.openingFiles.has(file)) {
+					return "This session is open in Kasane (or still closing). Switch away or remove it from the manager first";
 				}
 				return undefined;
 			},
 			renameOpenSession: (path, name) => {
 				const file = canonical(path);
-				const target = this.tabForFile(file);
+				const target = this.knownTabForFile(file);
 				if (target && target.status.phase !== "closing") {
 					target.session.setSessionName(name);
-				} else if (target || this.openingFiles.has(file)) {
-					this.warn("The session is opening or closing, try again shortly");
-				} else {
-					return false;
+					return true;
 				}
-				return true;
+				if (target || this.openingFiles.has(file)) {
+					this.warn("The session is opening or closing, try again shortly");
+					// Handled here: do not let /resume fall back to opening and writing the file itself.
+					return true;
+				}
+				return false;
 			},
 			shortcuts: (keys) => {
 				this.keys.reload();
@@ -333,16 +349,23 @@ export class KasaneHost {
 	}
 
 	private destroyTab(tab: Tab) {
+		this.closeTab(tab);
+	}
+
+	private closeTab(tab: Tab) {
 		if (!this.registry.current(tab) || tab.status.phase === "closing") return;
 		tab.status = { ...tab.status, phase: "closing" };
-		void bounded(tab.dispose()).then(
-			() =>
-				this.dispatch(() => {
-					this.registry.remove(tab);
-					this.registry.active?.mode.refreshView();
-				}),
-			(error) => this.warn(error),
-		);
+		void this.trackDisposal(tab, tab.dispose()).catch((error) => {
+			if (!this.quitting) this.warn(error);
+		});
+	}
+
+	/** Remove a closing tab from the registry once disposal finishes, even if an earlier wait timed out. */
+	private trackDisposal(tab: Tab, disposal: Promise<void>): Promise<void> {
+		return disposal.then(() => {
+			this.registry.remove(tab);
+			if (!this.quitting) this.registry.active?.mode.refreshView();
+		});
 	}
 
 	private failed(tab: Tab, error: unknown) {
@@ -369,6 +392,12 @@ export class KasaneHost {
 	private tabForFile(file?: string) {
 		if (!file) return undefined;
 		return [...this.registry.tabs.values()].find((tab) => tab.file === file && tab.status.phase !== "closing");
+	}
+
+	/** Like tabForFile, but also returns closing runtimes that have not finished disposal yet. */
+	private knownTabForFile(file?: string) {
+		if (!file) return undefined;
+		return [...this.registry.tabs.values()].find((tab) => tab.file === file);
 	}
 
 	private command(tab: Tab, text: string) {
@@ -461,12 +490,12 @@ export class KasaneHost {
 			.then(
 				async (runtime) => {
 					await this.editorReleased;
-					if (this.quitting) {
+					if (this.quitRequested) {
 						await runtime.dispose();
 						return;
 					}
 					this.dispatch(() => {
-						if (this.quitting) {
+						if (this.quitRequested) {
 							void runtime.dispose().catch(() => {});
 							return;
 						}
@@ -516,6 +545,10 @@ export class KasaneHost {
 			return;
 		}
 		if (this.openingFiles.has(file)) return;
+		if (this.knownTabForFile(file)) {
+			this.warn("Session is still closing, try again shortly");
+			return;
+		}
 		const availability = checkSessionAvailability(entry.sessionFile, entry.sessionId);
 		if (!availability.available) {
 			void this.manifest.load().catch(() => {});
@@ -546,6 +579,10 @@ export class KasaneHost {
 		const live = this.tabForFile(file);
 		if (live) {
 			this.activate(live);
+			return;
+		}
+		if (this.knownTabForFile(file)) {
+			this.warn("Session is still closing, try again shortly");
 			return;
 		}
 		let manager: SessionManager;
@@ -695,12 +732,10 @@ export class KasaneHost {
 			if (isCurrent) {
 				void live.interrupt().catch((error) => this.warn(error));
 				live.managerTitle = undefined;
+				// The session becomes a temporary session; clear its read-only tool filter with the flag.
+				live.session.setToolFilter(undefined);
 			} else {
-				live.status = { ...live.status, phase: "closing" };
-				void bounded(live.dispose()).then(
-					() => this.dispatch(() => this.registry.remove(live)),
-					(error) => this.warn(error),
-				);
+				this.closeTab(live);
 			}
 		}
 		this.readOnly.delete(file);
@@ -771,25 +806,90 @@ export class KasaneHost {
 	}
 
 	async quit() {
-		if (this.quitting) return;
+		if (this.quitting || this.quitFinished) return;
+		this.quitRequested = true;
 		this.quitting = true;
 		this.dismiss();
+		let failed = false;
+		const lateClosings: Promise<void>[] = [];
 		try {
 			await this.editorReleased;
-			await bounded(Promise.allSettled([...this.pending.values()]).then(() => {}));
-			const active = this.registry.active;
-			const tabs = [...this.registry.tabs.values()].filter((t) => t !== active);
-			if (active) tabs.push(active);
-			for (const tab of tabs) {
-				tab.status = { ...tab.status, phase: "closing" };
-				await bounded(tab.dispose());
-				this.registry.remove(tab);
-			}
-			await this.device.drainInput();
-			this.done.resolve();
 		} catch (error) {
-			this.quitting = false;
-			this.warn(error);
+			failed = true;
+			if (!this.quitFinished) {
+				this.quitting = false;
+				this.warn(error);
+			}
+			return;
 		}
+		try {
+			await bounded(
+				Promise.allSettled([...this.pending.values()]).then(() => {}),
+				this.closeTimeoutMs,
+			);
+		} catch {
+			failed = true;
+		}
+		const active = this.registry.active;
+		const tabs = [...this.registry.tabs.values()].filter((t) => t !== active);
+		if (active) tabs.push(active);
+		for (const tab of tabs) {
+			if (this.quitFinished) return;
+			if (!this.registry.current(tab)) continue;
+			tab.status = { ...tab.status, phase: "closing" };
+			const disposal = this.trackDisposal(tab, tab.dispose());
+			// Keep observing the underlying disposal after a timeout so rejections never go unhandled.
+			const observed = disposal.catch(() => {});
+			try {
+				await bounded(disposal, this.closeTimeoutMs);
+			} catch (error) {
+				failed = true;
+				lateClosings.push(observed);
+				if (!this.quitting || this.quitFinished) return;
+				this.warn(error);
+			}
+		}
+		if (this.quitFinished) return;
+		if (!failed) {
+			try {
+				await this.device.drainInput();
+			} catch {}
+			this.quitRequested = false;
+			this.quitFinished = true;
+			this.done.resolve();
+			return;
+		}
+
+		// A timeout resets quitting so exit keys work again. If the slow cleanup eventually
+		// finishes and no retry is currently running, finish quitting.
+		this.quitting = false;
+		this.quitTimedOut = true;
+		try {
+			this.warn(new Error("Session cleanup timed out. Press Ctrl+D to retry quitting or Ctrl+C to force quit"));
+		} catch {}
+		if (lateClosings.length > 0) {
+			void Promise.allSettled(lateClosings).then(() => {
+				if (this.quitRequested && !this.quitting && !this.quitFinished) void this.quit();
+			});
+		}
+	}
+
+	/** Exit immediately without waiting for stuck runtime cleanup (Ctrl+C during or after a quit timeout). */
+	forceQuit() {
+		if (this.quitFinished) return;
+		this.quitting = true;
+		this.quitRequested = false;
+		this.dismiss();
+		for (const tab of [...this.registry.tabs.values()]) {
+			try {
+				tab.mode.stop("resume-hint");
+			} catch {}
+			this.registry.remove(tab);
+		}
+		try {
+			this.gate.stop();
+		} catch {}
+		this.quitFinished = true;
+		this.done.resolve();
 	}
 }

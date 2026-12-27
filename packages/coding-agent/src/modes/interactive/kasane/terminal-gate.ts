@@ -31,9 +31,10 @@ export class TerminalGate {
 		this.deviceStarted = true;
 		this.device.start(
 			(data) => {
-				if (!this.owner?.input) return;
+				// Route even when the view's TUI has stopped (input is unset) so host-level
+				// recovery keys such as quit retry still reach the host.
 				if (this.route(data)) return;
-				this.owner.input(data);
+				this.owner?.input?.(data);
 			},
 			() => this.owner?.resize?.(),
 		);
