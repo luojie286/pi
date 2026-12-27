@@ -179,7 +179,13 @@ export class Tab implements Identity {
 	async dispose() {
 		if (this.disposing) return this.disposing;
 		await this.abort(true);
-		if (!this.disposing) this.disposing = this.finish();
+		if (!this.disposing) {
+			// Do not cache failures forever: a failed teardown can be retried explicitly by the user.
+			this.disposing = this.finish().catch((error: unknown) => {
+				this.disposing = undefined;
+				throw error;
+			});
+		}
 		return this.disposing;
 	}
 

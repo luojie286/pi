@@ -51,6 +51,7 @@ async function startHost(
 		prepare?: (env: { cwd: string; sessionDir: string }) => Promise<void> | void;
 		closeTimeoutMs?: number;
 		extensionFactories?: NonNullable<Parameters<typeof createHarness>[0]>["extensionFactories"];
+		beforeCreateHarness?: (index: number) => Promise<void> | void;
 	} = {},
 ) {
 	const cwd = mkdtempSync(join(tmpdir(), "kasane project "));
@@ -62,6 +63,7 @@ async function startHost(
 
 	const created: Harness[] = [];
 	const factory: CreateAgentSessionRuntimeFactory = async ({ sessionManager }) => {
+		if (options.beforeCreateHarness && created.length > 0) await options.beforeCreateHarness(created.length);
 		const harness = await createHarness({
 			sessionManager,
 			provider: `host-${created.length}`,
@@ -1022,6 +1024,125 @@ it("rejects ! commands before user_bash extensions can run them in a read-only s
 		s.send(paste("!echo allowed-by-extension"), enter);
 		await vi.waitFor(() => expect(userBashCalls).toEqual(["echo allowed-by-extension"]));
 		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("handled by extension"));
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
+it("does not reject host.run when a pending /new startup times out during quit and disposes late arrivals", async () => {
+	const startupGate = Promise.withResolvers<void>();
+	const s = await startHost({
+		storage: "disk",
+		closeTimeoutMs: 60,
+		beforeCreateHarness: async (index) => {
+			if (index === 1) await startupGate.promise;
+		},
+	});
+	try {
+		s.send(paste("/new"), enter);
+		await s.settle();
+		expect(s.created).toHaveLength(1); // /new is still creating its runtime in factory
+
+		let runError: unknown;
+		void s.run.catch((error: unknown) => {
+			runError = error;
+		});
+		let exited = false;
+		void s.run.then(() => {
+			exited = true;
+		});
+
+		await s.host.quit();
+		// Foreground tab was closed and removed, so there is no active tab to show warnings in.
+		expect(exited).toBe(false);
+		expect(runError).toBeUndefined();
+
+		// When /new finally finishes creating, its runtime must be disposed and the quit must finish on its own.
+		startupGate.resolve();
+		await vi.waitFor(() => expect(exited).toBe(true), { timeout: 5000, interval: 20 });
+		expect(runError).toBeUndefined();
+		expect(s.created).toHaveLength(2);
+	} finally {
+		startupGate.resolve();
+		await s.cleanup();
+	}
+}, 15000);
+
+it("never auto-retries a rejected dispose and keeps the event loop free for Ctrl+C force-quit", async () => {
+	const s = await startHost({ storage: "disk", closeTimeoutMs: 60 });
+	let disposeCalls = 0;
+	try {
+		vi.spyOn(s.created[0].session, "dispose").mockImplementation(() => {
+			disposeCalls++;
+			throw new Error("teardown failed immediately");
+		});
+		let exited = false;
+		void s.run.then(() => {
+			exited = true;
+		});
+
+		await s.host.quit();
+		expect(disposeCalls).toBe(1);
+
+		// If rejected disposals were auto-retried on a microtask chain, this timer could starve or spin thousands of retries.
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		expect(disposeCalls).toBe(1);
+		expect(exited).toBe(false);
+
+		// User still gets a way out from the keyboard.
+		s.send("\x03");
+		await vi.waitFor(() => expect(exited).toBe(true), { timeout: 2000, interval: 10 });
+	} finally {
+		vi.restoreAllMocks();
+		await s.cleanup();
+	}
+}, 15000);
+
+it("holds the project shell lock while a user_bash extension executes and returns its own result", async () => {
+	let extensionStarted = false;
+	const s = await startHost({
+		storage: "disk",
+		extensionFactories: [
+			(pi) => {
+				pi.on("user_bash", async () => {
+					extensionStarted = true;
+					return { result: { output: "ext-shell-done-marker", exitCode: 0, cancelled: false, truncated: false } };
+				});
+			},
+		],
+		prepare: async ({ cwd, sessionDir }) => {
+			const a = writeSeedSession(cwd, sessionDir, "holder a").getSessionFile()!;
+			const b = writeSeedSession(cwd, sessionDir, "ext shell b").getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: a, title: "Holder A" });
+			await store.add({ sessionFile: b, title: "Ext Shell B" });
+		},
+	});
+	try {
+		s.openRow("Holder A");
+		await s.ready(1);
+		s.openRow("Ext Shell B");
+		await s.ready(2);
+
+		// Session A holds the shared project shell lock.
+		const acquired = Promise.withResolvers<void>();
+		const releaseShell = Promise.withResolvers<void>();
+		const holding = s.created[1].session.withShellLock(async () => {
+			acquired.resolve();
+			await releaseShell.promise;
+		});
+		await acquired.promise;
+
+		// Session B runs !command which is fully handled by the extension returning result.
+		s.device.writes = [];
+		s.send(paste("!echo from-extension"), enter);
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		expect(extensionStarted).toBe(false); // must queue on the shell lock instead of running concurrently
+
+		releaseShell.resolve();
+		await holding;
+		await vi.waitFor(() => expect(extensionStarted).toBe(true));
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("ext-shell-done-marker"));
 	} finally {
 		await s.cleanup();
 	}

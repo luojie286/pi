@@ -150,9 +150,14 @@ export class ManifestStore {
 	load(): Promise<ManifestEntry[]> {
 		if (!this.loading) {
 			this.loading = (async () => {
-				// Drain queued local writes before reading so load() never observes an older on-disk
-				// snapshot while the in-memory revision already reflects those writes.
-				await this.saving;
+				// Drain until no new persist was queued while awaiting: a rename() may only reach
+				// persist() after load() already captured the previous this.saving promise.
+				let saving: Promise<void>;
+				do {
+					saving = this.saving;
+					await saving;
+				} while (this.saving !== saving);
+				// Read synchronously with the loop exit so no persist can interleave here.
 				const startRevision = this.revision;
 				const items = await this.readFromDisk();
 				// Local add/remove/rename during the read are newer than this snapshot.

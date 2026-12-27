@@ -7,22 +7,20 @@ import { SessionManager } from "../../src/core/session-manager.ts";
 import { checkSessionAvailability, ManifestStore } from "../../src/modes/interactive/kasane/manifest.ts";
 import { canonical } from "../../src/modes/interactive/kasane/registry.ts";
 
-const renameGate = {
-	target: "",
-	hold: undefined as Promise<void> | undefined,
-	entered: undefined as (() => void) | undefined,
-};
+const renameGate: {
+	target: string;
+	slots: Array<{ hold: Promise<void>; onEnter?: () => void }>;
+} = { target: "", slots: [] };
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
 		rename: async (from: Parameters<typeof actual.rename>[0], to: Parameters<typeof actual.rename>[0]) => {
-			if (renameGate.target && String(to) === renameGate.target && renameGate.hold) {
-				const hold = renameGate.hold;
-				renameGate.hold = undefined;
-				renameGate.entered?.();
-				await hold;
+			if (renameGate.target && String(to) === renameGate.target && renameGate.slots.length > 0) {
+				const slot = renameGate.slots.shift()!;
+				slot.onEnter?.();
+				await slot.hold;
 			}
 			return actual.rename(from, to);
 		},
@@ -263,8 +261,7 @@ it("does not overwrite a local mutation whose persist is still writing when load
 
 		const entered = Promise.withResolvers<void>();
 		renameGate.target = store.path;
-		renameGate.entered = () => entered.resolve();
-		renameGate.hold = release.promise;
+		renameGate.slots.push({ hold: release.promise, onEnter: () => entered.resolve() });
 
 		const renaming = store.rename(file, "New Title");
 		await entered.promise;
@@ -281,9 +278,53 @@ it("does not overwrite a local mutation whose persist is still writing when load
 		expect(JSON.parse(readFileSync(store.path, "utf8")).entries[0].title).toBe("New Title");
 	} finally {
 		renameGate.target = "";
-		renameGate.hold = undefined;
-		renameGate.entered = undefined;
+		renameGate.slots = [];
 		release.resolve();
+		s.cleanup();
+	}
+});
+
+it("does not mix an earlier saving promise with a later revision when load() is called in the same turn as rename()", async () => {
+	const s = setup();
+	const holdFirst = Promise.withResolvers<void>();
+	const holdSecond = Promise.withResolvers<void>();
+	try {
+		const store = new ManifestStore(s.root, { agentDir: s.agentDir });
+		const file = savedSession(s.root, s.sessionDir, "hello").getSessionFile()!;
+		await store.add({ sessionFile: file, title: "Initial" });
+
+		const enteredFirst = Promise.withResolvers<void>();
+		renameGate.target = store.path;
+		renameGate.slots.push(
+			{ hold: holdFirst.promise, onEnter: () => enteredFirst.resolve() },
+			{ hold: holdSecond.promise },
+		);
+
+		// First write is already in flight as this.saving (will land "Middle Title" on disk).
+		const renameMiddle = store.rename(file, "Middle Title");
+		await enteredFirst.promise;
+
+		// Same synchronous turn: rename() pauses at its first await; load() captures the current (Middle) saving.
+		const renameNew = store.rename(file, "New Title");
+		const loading = store.load();
+
+		// Let rename() resume first (bump revision and queue "New Title" after Middle) before releasing Middle's write.
+		// Persist is serialized, so only the in-memory update can complete before holdFirst is released.
+		await vi.waitFor(() => expect(store.entries[0].title).toBe("New Title"));
+
+		// Middle lands on disk first while "New Title" is still held before atomic rename.
+		holdFirst.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		holdSecond.resolve();
+		await Promise.all([renameMiddle, renameNew, loading]);
+
+		expect(store.entries[0].title).toBe("New Title");
+		expect(JSON.parse(readFileSync(store.path, "utf8")).entries[0].title).toBe("New Title");
+	} finally {
+		renameGate.target = "";
+		renameGate.slots = [];
+		holdFirst.resolve();
+		holdSecond.resolve();
 		s.cleanup();
 	}
 });

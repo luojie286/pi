@@ -34,10 +34,13 @@ vi.mock("../../src/modes/interactive/kasane/host.ts", async (importOriginal) => 
 });
 
 afterEach(() => {
+	captured.factory = undefined;
+	captured.firstRuntime = undefined;
+	captured.stopRun = undefined;
 	vi.unstubAllEnvs();
 });
 
-it("propagates CLI --api-key from the initial runtime to Kasane child runtimes", async () => {
+function setupKasaneCliEnv() {
 	const root = mkdtempSync(join(tmpdir(), "kasane cli key "));
 	const agentDir = join(root, "agent");
 	const projectDir = join(root, "project");
@@ -55,6 +58,22 @@ it("propagates CLI --api-key from the initial runtime to Kasane child runtimes",
 	Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
 	process.chdir(projectDir);
 
+	return {
+		root,
+		agentDir,
+		projectDir,
+		restore: () => {
+			captured.stopRun?.();
+			process.chdir(originalCwd);
+			if (stdinTty) Object.defineProperty(process.stdin, "isTTY", stdinTty);
+			if (stdoutTty) Object.defineProperty(process.stdout, "isTTY", stdoutTty);
+			rmSync(root, { recursive: true, force: true });
+		},
+	};
+}
+
+it("propagates CLI --api-key from the initial runtime to Kasane child runtimes", async () => {
+	const env = setupKasaneCliEnv();
 	const children: Array<Awaited<ReturnType<typeof createAgentSessionRuntime>>> = [];
 	try {
 		const running = main(
@@ -84,18 +103,18 @@ it("propagates CLI --api-key from the initial runtime to Kasane child runtimes",
 		const factory = captured.factory as CreateAgentSessionRuntimeFactory;
 		// Mimic /new and /resume child runtimes built by KasaneHost via createAgentSessionRuntime.
 		const childNew = await createAgentSessionRuntime(factory, {
-			cwd: projectDir,
-			agentDir,
-			sessionManager: SessionManager.inMemory(projectDir),
+			cwd: env.projectDir,
+			agentDir: env.agentDir,
+			sessionManager: SessionManager.inMemory(env.projectDir),
 			sessionStartEvent: { type: "session_start", reason: "new" },
 		});
 		children.push(childNew);
 		expect((await childNew.services.modelRuntime.getAuth("openai"))?.auth.apiKey).toBe("sk-cli-only-secret");
 
 		const childResume = await createAgentSessionRuntime(factory, {
-			cwd: projectDir,
-			agentDir,
-			sessionManager: SessionManager.inMemory(projectDir),
+			cwd: env.projectDir,
+			agentDir: env.agentDir,
+			sessionManager: SessionManager.inMemory(env.projectDir),
 			sessionStartEvent: { type: "session_start", reason: "resume" },
 		});
 		children.push(childResume);
@@ -104,11 +123,44 @@ it("propagates CLI --api-key from the initial runtime to Kasane child runtimes",
 		captured.stopRun?.();
 		await running;
 	} finally {
-		captured.stopRun?.();
 		for (const child of children) await child.dispose().catch(() => {});
-		process.chdir(originalCwd);
-		if (stdinTty) Object.defineProperty(process.stdin, "isTTY", stdinTty);
-		if (stdoutTty) Object.defineProperty(process.stdout, "isTTY", stdoutTty);
-		rmSync(root, { recursive: true, force: true });
+		env.restore();
+	}
+}, 40_000);
+
+it("injects CLI --api-key before model scope resolution for --models without --provider", async () => {
+	const env = setupKasaneCliEnv();
+	try {
+		const running = main(
+			[
+				"--offline",
+				"--model",
+				"openai/gpt-4.1-mini",
+				"--models",
+				"openai/gpt-4.1-mini",
+				"--api-key",
+				"sk-cli-scope-secret",
+				"--no-session",
+			],
+			{ extensionFactories: [] },
+		);
+		await vi.waitFor(
+			() => {
+				expect(captured.stopRun).toBeDefined();
+			},
+			{ timeout: 20_000 },
+		);
+
+		// Without pre-injection, resolveModelScope() filters by getAvailable() and drops OpenAI models (no auth yet).
+		const first = captured.firstRuntime as Awaited<ReturnType<typeof createAgentSessionRuntime>>;
+		expect(first.session.scopedModels.map((scoped) => `${scoped.model.provider}/${scoped.model.id}`)).toEqual([
+			"openai/gpt-4.1-mini",
+		]);
+		expect((await first.services.modelRuntime.getAuth("openai"))?.auth.apiKey).toBe("sk-cli-scope-secret");
+
+		captured.stopRun?.();
+		await running;
+	} finally {
+		env.restore();
 	}
 }, 40_000);

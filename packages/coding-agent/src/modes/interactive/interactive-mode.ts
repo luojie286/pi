@@ -7352,17 +7352,34 @@ export class InteractiveMode {
 
 		const extensionRunner = this.session.extensionRunner;
 
-		// Emit user_bash event to let extensions intercept
+		// Emit user_bash under the project shell lock so extensions that execute and return a full result
+		// cannot run concurrently with another session's shell. Release before executeBash, which locks itself.
 		let eventResult: UserBashEventResult | undefined;
 		try {
-			eventResult = await extensionRunner.emitUserBash({
-				type: "user_bash",
-				command,
-				excludeFromContext,
-				cwd: this.sessionManager.getCwd(),
+			eventResult = await this.session.withShellLock(async (signal) => {
+				let emitted: UserBashEventResult | undefined;
+				try {
+					emitted = await extensionRunner.emitUserBash({
+						type: "user_bash",
+						command,
+						excludeFromContext,
+						cwd: this.sessionManager.getCwd(),
+					});
+				} catch {
+					// The extension runner already reported the error. Do not fall back to local execution.
+					return undefined;
+				}
+				if (signal.aborted) throw new Error("Operation aborted");
+				return emitted;
 			});
-		} catch {
-			// The extension runner already reported the error. Do not fall back to local execution.
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (message === "Operation aborted") {
+				this.options.managed?.shellResult("aborted");
+			} else {
+				this.options.managed?.shellResult("error");
+				this.showError(`Bash command failed: ${message}`);
+			}
 			return;
 		}
 

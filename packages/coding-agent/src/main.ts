@@ -48,7 +48,12 @@ import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
-import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.ts";
+import {
+	resolveCliModel,
+	resolveModelScope,
+	resolveModelScopeFromModels,
+	type ScopedModel,
+} from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
@@ -601,6 +606,22 @@ function buildSessionOptions(
 	return { options, cliThinkingFromModel, diagnostics };
 }
 
+/** Best-effort provider for pre-injecting CLI --api-key before model scope resolution filters by auth. */
+function resolveApiKeyProviderForScope(
+	cliProvider: string | undefined,
+	modelPatterns: string[] | undefined,
+	modelRuntime: ModelRuntime,
+): string | undefined {
+	if (cliProvider) return cliProvider;
+	if (!modelPatterns || modelPatterns.length === 0) return undefined;
+	const providers = new Set(
+		resolveModelScopeFromModels(modelPatterns, modelRuntime.getModels()).scopedModels.map(
+			(scoped) => scoped.model.provider,
+		),
+	);
+	return providers.size === 1 ? [...providers][0] : undefined;
+}
+
 function resolveCliPaths(cwd: string, paths: string[] | undefined): string[] | undefined {
 	return paths?.map((value) => (isLocalPath(value) ? resolvePath(value, cwd) : value));
 }
@@ -875,6 +896,16 @@ export async function main(args: string[], options?: MainOptions) {
 		];
 
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
+		// Inject CLI --api-key before resolveModelScope() (which queries available/authenticated models).
+		if (child && cliRuntimeApiKey) {
+			await modelRuntime.setRuntimeApiKey(cliRuntimeApiKey.provider, cliRuntimeApiKey.key);
+		} else if (!child && parsed.apiKey) {
+			const preProvider = resolveApiKeyProviderForScope(parsed.provider, modelPatterns, modelRuntime);
+			if (preProvider) {
+				await modelRuntime.setRuntimeApiKey(preProvider, parsed.apiKey);
+				cliRuntimeApiKey = { provider: preProvider, key: parsed.apiKey };
+			}
+		}
 		const scopedModels =
 			modelPatterns && modelPatterns.length > 0
 				? await resolveModelScope(modelPatterns, modelRuntime, { signal: AbortSignal.timeout(15_000) })
@@ -903,10 +934,6 @@ export async function main(args: string[], options?: MainOptions) {
 				cliRuntimeApiKey = { provider: sessionOptions.model.provider, key: parsed.apiKey };
 			}
 		}
-		if (child && cliRuntimeApiKey) {
-			await modelRuntime.setRuntimeApiKey(cliRuntimeApiKey.provider, cliRuntimeApiKey.key);
-		}
-
 		const created = await createAgentSessionFromServices({
 			services,
 			sessionManager,

@@ -4117,6 +4117,23 @@ export class AgentSession {
 			throw new Error("Kasane read-only session does not allow the shell");
 	}
 
+	/** Run fn while holding the project shell lock (used to serialize extension-executed user_bash commands). */
+	async withShellLock<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+		const abortController = new AbortController();
+		this._bashAbortControllers.add(abortController);
+		try {
+			if (this._toolLocks) {
+				return await this._toolLocks.withShellLock(
+					{ signal: abortController.signal, onWait: (state) => this.onToolLockWait?.(state) },
+					() => fn(abortController.signal),
+				);
+			}
+			return await fn(abortController.signal);
+		} finally {
+			this._bashAbortControllers.delete(abortController);
+		}
+	}
+
 	async executeBash(
 		command: string,
 		onChunk?: (chunk: string) => void,

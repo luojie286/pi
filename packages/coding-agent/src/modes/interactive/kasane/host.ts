@@ -40,6 +40,8 @@ export function availableKeys(keys: KeybindingsManager, extensions: KeyId[]) {
 	return keys.getKeys("app.kasane.toggle").filter((key) => !occupied.has(key));
 }
 
+class OperationTimeoutError extends Error {}
+
 // Covers tool cancellation, extension teardown and credential flushes. A timeout
 // never implies the process stopped.
 async function bounded(operation: Promise<void>, ms = 10_000) {
@@ -48,12 +50,29 @@ async function bounded(operation: Promise<void>, ms = 10_000) {
 		await Promise.race([
 			operation,
 			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new Error("The operation did not finish in time. Try closing again")), ms);
+				timer = setTimeout(
+					() => reject(new OperationTimeoutError("The operation did not finish in time. Try closing again")),
+					ms,
+				);
 			}),
 		]);
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** Track whether a task has already settled so failed promises are never treated as late completions. */
+function trackSettled(task: Promise<unknown>) {
+	let settled = false;
+	void task.then(
+		() => {
+			settled = true;
+		},
+		() => {
+			settled = true;
+		},
+	);
+	return () => settled;
 }
 
 /**
@@ -103,6 +122,7 @@ export class KasaneHost {
 	private quitRequested = false;
 	private quitFinished = false;
 	private quitTimedOut = false;
+	private autoQuitTimer?: NodeJS.Timeout;
 	private readonly closeTimeoutMs: number;
 	private refreshTimer?: NodeJS.Timeout;
 	private readonly queue: Array<() => void> = [];
@@ -192,7 +212,13 @@ export class KasaneHost {
 			return true;
 		}
 		const tab = this.registry.active;
-		if (!tab) return true;
+		if (!tab) {
+			if (this.quitRequested || this.quitTimedOut) {
+				if (this.keys.matches(data, "app.exit")) void this.quit();
+				else if (this.quitTimedOut && this.keys.matches(data, "app.clear")) this.forceQuit();
+			}
+			return true;
+		}
 		if (tab.status.phase === "closing") {
 			// Closing after a timed-out quit: keep exit keys working instead of swallowing all input.
 			if (this.keys.matches(data, "app.exit")) void this.quit();
@@ -805,30 +831,40 @@ export class KasaneHost {
 		);
 	}
 
+	/** Show a non-fatal quit notice without ever rejecting host.run() (even with no foreground tab left). */
+	private reportQuitIssue(message: string) {
+		const active = this.registry.active;
+		if (!active) return;
+		try {
+			active.mode.showWarning(clean(message));
+		} catch {}
+	}
+
 	async quit() {
 		if (this.quitting || this.quitFinished) return;
 		this.quitRequested = true;
 		this.quitting = true;
 		this.dismiss();
 		let failed = false;
-		const lateClosings: Promise<void>[] = [];
+		const lateTasks: Promise<void>[] = [];
 		try {
-			await this.editorReleased;
-		} catch (error) {
+			await bounded(this.editorReleased ?? Promise.resolve(), this.closeTimeoutMs);
+		} catch {
 			failed = true;
-			if (!this.quitFinished) {
-				this.quitting = false;
-				this.warn(error);
-			}
-			return;
 		}
+		const pendingTasks = [...this.pending.values()];
+		const pendingSettled = pendingTasks.map(trackSettled);
 		try {
 			await bounded(
-				Promise.allSettled([...this.pending.values()]).then(() => {}),
+				Promise.allSettled(pendingTasks).then(() => {}),
 				this.closeTimeoutMs,
 			);
 		} catch {
 			failed = true;
+			// Late /new or /resume startups dispose their runtime once quitRequested is seen; wait for that too.
+			pendingTasks.forEach((task, index) => {
+				if (!pendingSettled[index]!()) lateTasks.push(task.catch(() => {}));
+			});
 		}
 		const active = this.registry.active;
 		const tabs = [...this.registry.tabs.values()].filter((t) => t !== active);
@@ -838,19 +874,21 @@ export class KasaneHost {
 			if (!this.registry.current(tab)) continue;
 			tab.status = { ...tab.status, phase: "closing" };
 			const disposal = this.trackDisposal(tab, tab.dispose());
-			// Keep observing the underlying disposal after a timeout so rejections never go unhandled.
-			const observed = disposal.catch(() => {});
+			const isSettled = trackSettled(disposal);
 			try {
 				await bounded(disposal, this.closeTimeoutMs);
 			} catch (error) {
 				failed = true;
-				lateClosings.push(observed);
-				if (!this.quitting || this.quitFinished) return;
-				this.warn(error);
+				// Only tasks still running after a timeout may trigger a late auto-continuation.
+				// Already-rejected disposals never auto-retry (that would spin the microtask queue).
+				if (error instanceof OperationTimeoutError && !isSettled()) {
+					lateTasks.push(disposal.catch(() => {}));
+				}
 			}
 		}
 		if (this.quitFinished) return;
 		if (!failed) {
+			this.clearAutoQuitTimer();
 			try {
 				await this.device.drainInput();
 			} catch {}
@@ -860,23 +898,34 @@ export class KasaneHost {
 			return;
 		}
 
-		// A timeout resets quitting so exit keys work again. If the slow cleanup eventually
-		// finishes and no retry is currently running, finish quitting.
+		// A timeout resets quitting so exit keys work again. Only still-pending work is
+		// watched; schedule any continuation on a timer (macrotask) so I/O and keys never starve.
 		this.quitting = false;
 		this.quitTimedOut = true;
-		try {
-			this.warn(new Error("Session cleanup timed out. Press Ctrl+D to retry quitting or Ctrl+C to force quit"));
-		} catch {}
-		if (lateClosings.length > 0) {
-			void Promise.allSettled(lateClosings).then(() => {
-				if (this.quitRequested && !this.quitting && !this.quitFinished) void this.quit();
+		this.reportQuitIssue("Session cleanup is not finished. Press Ctrl+D to retry quitting or Ctrl+C to force quit");
+		if (lateTasks.length > 0) {
+			void Promise.allSettled(lateTasks).then(() => {
+				if (this.quitFinished || !this.quitRequested || this.quitting) return;
+				this.autoQuitTimer = setTimeout(() => {
+					this.autoQuitTimer = undefined;
+					if (this.quitFinished || !this.quitRequested || this.quitting) return;
+					void this.quit();
+				}, 200);
 			});
 		}
 	}
 
-	/** Exit immediately without waiting for stuck runtime cleanup (Ctrl+C during or after a quit timeout). */
+	private clearAutoQuitTimer() {
+		if (this.autoQuitTimer) {
+			clearTimeout(this.autoQuitTimer);
+			this.autoQuitTimer = undefined;
+		}
+	}
+
+	/** Exit immediately without waiting for stuck runtime cleanup (Ctrl+C after a quit timeout). */
 	forceQuit() {
 		if (this.quitFinished) return;
+		this.clearAutoQuitTimer();
 		this.quitting = true;
 		this.quitRequested = false;
 		this.dismiss();

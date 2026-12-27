@@ -33,10 +33,11 @@
 - Fixed provider errors reading "Connection closed." not triggering automatic retries ([#12064](https://github.com/earendil-works/pi/issues/12064))
 - Fixed Alt+V screenshot paste and other modified keys in Windows Terminal when starting Kasane or switching sessions.
 - Fixed `/resume` in Kasane allowing deletion, rename or reopening of a session file while its runtime is still closing after being removed or replaced.
-- Fixed quitting in Kasane becoming impossible to retry from the keyboard after session cleanup timed out; quitting now resumes automatically if late cleanup finishes, and `Ctrl+D` retries while `Ctrl+C` force-quits after a timeout.
+- Fixed quitting in Kasane becoming impossible to retry from the keyboard after session cleanup or an in-flight `/new`/`/resume` startup timed out; late startups are disposed and quitting resumes automatically when late work finishes, `Ctrl+D` retries, and `Ctrl+C` force-quits after a timeout. Immediately failing cleanups are never auto-retried.
+- Fixed extensions handling `user_bash` in Kasane running shell commands concurrently with other sessions' shells by returning a full `result`; `user_bash` handling now takes the project shell lock.
 - Fixed a concurrent Kasane manifest `load()` overwriting local add/remove/rename changes whose disk write had not finished yet.
 - Fixed Kasane read-only sessions running `!` commands handled by `user_bash` extensions and keeping read-only tools blocked after removing the current item from the list.
-- Fixed CLI `--api-key` being lost in Kasane sessions opened after startup (`/new`, `/resume`, `/clone`, `/fork`).
+- Fixed CLI `--api-key` being lost in Kasane sessions opened after startup (`/new`, `/resume`, `/clone`, `/fork`) or missing while resolving `--models` / configured model scopes.
 
 ## [1.5.2] - 2026-11-10
 
