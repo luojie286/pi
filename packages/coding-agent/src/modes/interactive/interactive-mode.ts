@@ -7354,25 +7354,31 @@ export class InteractiveMode {
 
 		// Emit user_bash under the project shell lock so extensions that execute and return a full result
 		// cannot run concurrently with another session's shell. Release before executeBash, which locks itself.
-		let eventResult: UserBashEventResult | undefined;
+		type EmitOutcome =
+			| { status: "ok"; result: UserBashEventResult | undefined }
+			| { status: "aborted" }
+			| { status: "failed" };
+		let outcome: EmitOutcome;
 		try {
-			eventResult = await this.session.withShellLock(async (signal) => {
-				let emitted: UserBashEventResult | undefined;
+			outcome = await this.session.withShellLock(async (signal): Promise<EmitOutcome> => {
+				// Re-check inside the lock: read-only may have been toggled on while this command queued.
+				this.session.assertShellAllowed();
+				if (signal.aborted) return { status: "aborted" };
 				try {
-					emitted = await extensionRunner.emitUserBash({
+					const emitted = await extensionRunner.emitUserBash({
 						type: "user_bash",
 						command,
 						excludeFromContext,
 						cwd: this.sessionManager.getCwd(),
 					});
+					return { status: "ok", result: emitted };
 				} catch {
-					// The extension runner already reported the error. Do not fall back to local execution.
-					return undefined;
+					// The extension runner already reported the error. Fail closed: never run locally (#9068).
+					return { status: "failed" };
 				}
-				if (signal.aborted) throw new Error("Operation aborted");
-				return emitted;
 			});
 		} catch (error) {
+			// Only lock-wait, lock-abort, or in-lock read-only errors reach here; user_bash failures were caught above.
 			const message = error instanceof Error ? error.message : String(error);
 			if (message === "Operation aborted") {
 				this.options.managed?.shellResult("aborted");
@@ -7382,6 +7388,13 @@ export class InteractiveMode {
 			}
 			return;
 		}
+
+		if (outcome.status === "aborted") {
+			this.options.managed?.shellResult("aborted");
+			return;
+		}
+		if (outcome.status === "failed") return; // fail closed (#9068), never fall through to local executeBash
+		const eventResult = outcome.result;
 
 		// If extension returned a full result, use it directly
 		if (eventResult?.result) {

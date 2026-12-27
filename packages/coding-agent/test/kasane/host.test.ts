@@ -1029,6 +1029,61 @@ it("rejects ! commands before user_bash extensions can run them in a read-only s
 	}
 }, 20000);
 
+it("re-checks read-only inside the shell lock so toggling read-only while queued blocks the command", async () => {
+	let extensionStarted = false;
+	const s = await startHost({
+		storage: "disk",
+		extensionFactories: [
+			(pi) => {
+				pi.on("user_bash", async () => {
+					extensionStarted = true;
+					return { result: { output: "should-not-run", exitCode: 0, cancelled: false, truncated: false } };
+				});
+			},
+		],
+		prepare: async ({ cwd, sessionDir }) => {
+			const a = writeSeedSession(cwd, sessionDir, "queue holder").getSessionFile()!;
+			const b = writeSeedSession(cwd, sessionDir, "queued readonly target").getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: a, title: "Queue Holder" });
+			await store.add({ sessionFile: b, title: "Queue Target" });
+		},
+	});
+	try {
+		s.openRow("Queue Holder");
+		await s.ready(1);
+		s.openRow("Queue Target");
+		await s.ready(2);
+
+		const acquired = Promise.withResolvers<void>();
+		const releaseShell = Promise.withResolvers<void>();
+		const holding = s.created[1].session.withShellLock(async () => {
+			acquired.resolve();
+			await releaseShell.promise;
+		});
+		await acquired.promise;
+
+		// Session B (writable at submit time) queues on the shell lock.
+		s.device.writes = [];
+		s.send(paste("!echo queued-before-readonly"), enter);
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(extensionStarted).toBe(false);
+
+		// Toggle read-only on session B while it is still queued on the shell lock.
+		s.selectRow("Queue Target");
+		s.send("w");
+		expect(s.created[2].session.getActiveToolNames()).not.toContain("bash");
+		s.send(esc);
+
+		releaseShell.resolve();
+		await holding;
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("does not allow the shell"));
+		expect(extensionStarted).toBe(false);
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
 it("does not reject host.run when a pending /new startup times out during quit and disposes late arrivals", async () => {
 	const startupGate = Promise.withResolvers<void>();
 	const s = await startHost({

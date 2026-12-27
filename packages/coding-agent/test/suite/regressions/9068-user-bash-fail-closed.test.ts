@@ -115,6 +115,7 @@ async function startRpcHarness(extension: (pi: ExtensionAPI) => void): Promise<{
 }
 
 type InteractiveBashContext = {
+	options: { managed?: undefined };
 	defaultEditor: { onSubmit?: (text: string) => Promise<void> | void };
 	editor: { addToHistory?: (text: string) => void };
 	session: Harness["session"];
@@ -221,15 +222,17 @@ describe("RPC user_bash failure handling (#9068)", () => {
 
 describe("Interactive user_bash failure handling (#9068)", () => {
 	test.each([
-		["!pwd", false],
-		["!!pwd", true],
-	])("fails closed for %s when a handler returns an empty result", async (input, excludeFromContext) => {
+		{ input: "!pwd", excludeFromContext: false, mode: "invalid" },
+		{ input: "!!pwd", excludeFromContext: true, mode: "invalid" },
+		{ input: "!pwd", excludeFromContext: false, mode: "throw" },
+	])("fails closed for $input when a handler fails ($mode)", async ({ input, excludeFromContext, mode }) => {
 		const events: UserBashEvent[] = [];
 		const harness = await createHarness({
 			extensionFactories: [
 				(pi) => {
 					pi.on("user_bash", async (event) => {
 						events.push(event);
+						if (mode === "throw") throw new Error("Routing failed");
 						return {} as unknown as UserBashEventResult;
 					});
 				},
@@ -237,6 +240,7 @@ describe("Interactive user_bash failure handling (#9068)", () => {
 		});
 		const executeBash = vi.spyOn(harness.session, "executeBash").mockResolvedValue(localResult);
 		const context: InteractiveBashContext = {
+			options: {},
 			defaultEditor: {},
 			editor: { addToHistory: vi.fn() },
 			session: harness.session,

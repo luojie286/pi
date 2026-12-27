@@ -608,17 +608,29 @@ function buildSessionOptions(
 
 /** Best-effort provider for pre-injecting CLI --api-key before model scope resolution filters by auth. */
 function resolveApiKeyProviderForScope(
-	cliProvider: string | undefined,
+	parsed: Args,
 	modelPatterns: string[] | undefined,
 	modelRuntime: ModelRuntime,
 ): string | undefined {
-	if (cliProvider) return cliProvider;
+	// Explicit --model decides key ownership first, using the same resolver as buildSessionOptions.
+	if (parsed.model) {
+		return resolveCliModel({
+			cliProvider: parsed.provider,
+			cliModel: parsed.model,
+			cliThinking: parsed.thinking,
+			inlineApiKey: Boolean(parsed.apiKey),
+			modelRuntime,
+		}).model?.provider;
+	}
 	if (!modelPatterns || modelPatterns.length === 0) return undefined;
-	const providers = new Set(
-		resolveModelScopeFromModels(modelPatterns, modelRuntime.getModels()).scopedModels.map(
-			(scoped) => scoped.model.provider,
-		),
+	let candidates = resolveModelScopeFromModels(modelPatterns, modelRuntime.getModels()).scopedModels.map(
+		(scoped) => scoped.model,
 	);
+	if (parsed.provider) {
+		const wanted = parsed.provider.toLowerCase();
+		candidates = candidates.filter((model) => model.provider.toLowerCase() === wanted);
+	}
+	const providers = new Set(candidates.map((model) => model.provider));
 	return providers.size === 1 ? [...providers][0] : undefined;
 }
 
@@ -897,12 +909,14 @@ export async function main(args: string[], options?: MainOptions) {
 
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
 		// Inject CLI --api-key before resolveModelScope() (which queries available/authenticated models).
+		let preInjectedProvider: string | undefined;
 		if (child && cliRuntimeApiKey) {
 			await modelRuntime.setRuntimeApiKey(cliRuntimeApiKey.provider, cliRuntimeApiKey.key);
 		} else if (!child && parsed.apiKey) {
-			const preProvider = resolveApiKeyProviderForScope(parsed.provider, modelPatterns, modelRuntime);
+			const preProvider = resolveApiKeyProviderForScope(parsed, modelPatterns, modelRuntime);
 			if (preProvider) {
 				await modelRuntime.setRuntimeApiKey(preProvider, parsed.apiKey);
+				preInjectedProvider = preProvider;
 				cliRuntimeApiKey = { provider: preProvider, key: parsed.apiKey };
 			}
 		}
@@ -930,8 +944,13 @@ export async function main(args: string[], options?: MainOptions) {
 					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
 				});
 			} else {
-				await modelRuntime.setRuntimeApiKey(sessionOptions.model.provider, parsed.apiKey);
-				cliRuntimeApiKey = { provider: sessionOptions.model.provider, key: parsed.apiKey };
+				const finalProvider = sessionOptions.model.provider;
+				// Never leave the CLI key bound to two providers if pre-injection disagreed with the final model.
+				if (preInjectedProvider && preInjectedProvider !== finalProvider) {
+					await modelRuntime.removeRuntimeApiKey(preInjectedProvider);
+				}
+				await modelRuntime.setRuntimeApiKey(finalProvider, parsed.apiKey);
+				cliRuntimeApiKey = { provider: finalProvider, key: parsed.apiKey };
 			}
 		}
 		const created = await createAgentSessionFromServices({
@@ -1066,7 +1085,9 @@ export async function main(args: string[], options?: MainOptions) {
 			} finally {
 				stopThemeWatcher();
 			}
-			return;
+			// Like InteractiveMode.shutdown(), exit explicitly so timers or children left behind by
+			// stuck extensions cannot keep the Node process alive after a normal or forced quit.
+			process.exit(0);
 		}
 		const interactiveMode = new InteractiveMode(runtime, options);
 		if (startupBenchmark) {

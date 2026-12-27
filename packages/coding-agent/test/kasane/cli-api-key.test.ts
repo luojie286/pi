@@ -37,8 +37,21 @@ afterEach(() => {
 	captured.factory = undefined;
 	captured.firstRuntime = undefined;
 	captured.stopRun = undefined;
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });
+
+function expectExitOnQuit(running: Promise<void>): Promise<void> {
+	const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+		throw new Error(`process.exit(${code})`);
+	}) as typeof process.exit);
+	captured.stopRun?.();
+	return expect(running)
+		.rejects.toThrow("process.exit(0)")
+		.then(() => {
+			expect(exitSpy).toHaveBeenCalledWith(0);
+		});
+}
 
 function setupKasaneCliEnv() {
 	const root = mkdtempSync(join(tmpdir(), "kasane cli key "));
@@ -120,8 +133,7 @@ it("propagates CLI --api-key from the initial runtime to Kasane child runtimes",
 		children.push(childResume);
 		expect((await childResume.services.modelRuntime.getAuth("openai"))?.auth.apiKey).toBe("sk-cli-only-secret");
 
-		captured.stopRun?.();
-		await running;
+		await expectExitOnQuit(running);
 	} finally {
 		for (const child of children) await child.dispose().catch(() => {});
 		env.restore();
@@ -158,8 +170,43 @@ it("injects CLI --api-key before model scope resolution for --models without --p
 		]);
 		expect((await first.services.modelRuntime.getAuth("openai"))?.auth.apiKey).toBe("sk-cli-scope-secret");
 
-		captured.stopRun?.();
-		await running;
+		await expectExitOnQuit(running);
+	} finally {
+		env.restore();
+	}
+}, 40_000);
+
+it("binds CLI --api-key only to the explicit --model provider, not an Anthropic-only --models list", async () => {
+	const env = setupKasaneCliEnv();
+	vi.stubEnv("ANTHROPIC_API_KEY", undefined);
+	try {
+		const running = main(
+			[
+				"--offline",
+				"--model",
+				"openai/gpt-4.1-mini",
+				"--models",
+				"anthropic/claude-haiku-4-5",
+				"--api-key",
+				"sk-openai-only-secret",
+				"--no-session",
+			],
+			{ extensionFactories: [] },
+		);
+		await vi.waitFor(
+			() => {
+				expect(captured.stopRun).toBeDefined();
+			},
+			{ timeout: 20_000 },
+		);
+
+		const first = captured.firstRuntime as Awaited<ReturnType<typeof createAgentSessionRuntime>>;
+		expect(first.session.model?.provider).toBe("openai");
+		expect((await first.services.modelRuntime.getAuth("openai"))?.auth.apiKey).toBe("sk-openai-only-secret");
+		// Anthropic must NOT have the OpenAI key attached to its runtime credentials.
+		expect((await first.services.modelRuntime.getAuth("anthropic"))?.auth.apiKey).toBeUndefined();
+
+		await expectExitOnQuit(running);
 	} finally {
 		env.restore();
 	}
