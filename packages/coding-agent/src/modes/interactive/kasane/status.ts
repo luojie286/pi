@@ -1,12 +1,17 @@
 import type { AgentSessionEvent } from "../../../core/agent-session.ts";
+import type { LockWaitState } from "./locks.ts";
 
 type Result = "none" | "ok" | "aborted" | "error";
+export type LockHold = { kind: "file"; path: string } | { kind: "shell" };
+
 export interface Status {
-	phase: "opening" | "ready" | "closing" | "faulted";
+	phase: "not_started" | "opening" | "ready" | "closing" | "faulted";
 	runOpen: boolean;
 	retrying: boolean;
 	compacting: boolean;
 	waiting: boolean;
+	lock?: LockHold;
+	unavailable?: boolean;
 	bash?: string;
 	unread: boolean;
 	attempt: Result;
@@ -34,16 +39,28 @@ export type Update =
 	| AgentSessionEvent
 	| { type: "ui_prompt_start" | "ui_prompt_end" | "ready" }
 	| { type: "failed" }
+	| { type: "lock_wait"; state: LockWaitState }
 	| { type: "shell"; command?: string; result?: Result };
 
 export function reduceStatus(state: Status, event: Update, background: boolean, now: number): Status {
 	// Ignore token deltas: even allocating a new row on every chunk is unnecessary.
 	switch (event.type) {
 		case "ready":
-			return { ...state, phase: "ready", activity: "ready", updated: now };
+			return { ...state, phase: "ready", lock: undefined, activity: "ready", updated: now };
+		case "lock_wait":
+			return {
+				...state,
+				lock: event.state.waiting
+					? event.state.kind === "file"
+						? { kind: "file", path: event.state.path }
+						: { kind: "shell" }
+					: undefined,
+				updated: now,
+			};
 		case "agent_start":
 			return {
 				...state,
+				lock: undefined,
 				runOpen: true,
 				attempt: "none",
 				lastResult: "none",
@@ -92,6 +109,7 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 							: state.attempt;
 			return {
 				...state,
+				lock: undefined,
 				runOpen: false,
 				retrying: false,
 				lastResult,
@@ -106,10 +124,14 @@ export function reduceStatus(state: Status, event: Update, background: boolean, 
 }
 
 export function label(s: Status) {
+	if (s.unavailable) return "unavailable";
 	if (s.phase === "faulted") return "faulted";
 	if (s.phase === "closing") return "closing";
+	if (s.phase === "not_started") return "not started";
+	if (s.lock?.kind === "file") return `file lock: ${s.lock.path}`;
+	if (s.lock?.kind === "shell") return "shell lock";
 	if (s.waiting) return "waiting";
-	if (s.phase === "opening") return "opening";
+	if (s.phase === "opening") return "starting";
 	if (s.retrying) return "retrying";
 	if (s.compacting) return "compacting";
 	if (s.runOpen || s.bash) return "running";

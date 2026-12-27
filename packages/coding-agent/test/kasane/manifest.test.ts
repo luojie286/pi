@@ -205,6 +205,32 @@ it("keeps manager title independent of sessionName and never writes the session 
 	}
 });
 
+it("does not overwrite local mutations that happen while a background load() is in flight", async () => {
+	const s = setup();
+	try {
+		const store = new ManifestStore(s.root, { agentDir: s.agentDir });
+		const m1 = savedSession(s.root, s.sessionDir, "one");
+		const m2 = savedSession(s.root, s.sessionDir, "two");
+		await store.add({ sessionFile: m1.getSessionFile()!, title: "First" });
+		await store.add({ sessionFile: m2.getSessionFile()!, title: "Second" });
+
+		const pendingLoad = store.load();
+		const removed = store.remove(m1.getSessionFile()!);
+		const added = store.add({
+			sessionFile: savedSession(s.root, s.sessionDir, "three").getSessionFile()!,
+			title: "Third",
+		});
+		await Promise.all([pendingLoad, removed, added]);
+		expect(store.entries.map((e) => e.title).sort()).toEqual(["Second", "Third"]);
+		expect((await new ManifestStore(s.root, { agentDir: s.agentDir }).load()).map((e) => e.title).sort()).toEqual([
+			"Second",
+			"Third",
+		]);
+	} finally {
+		s.cleanup();
+	}
+});
+
 it("validates root and entry schema on load", async () => {
 	const s = setup();
 	try {

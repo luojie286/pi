@@ -48,6 +48,8 @@ class SessionSelectorHeader implements Component {
 	private sortMode: SortMode;
 	private nameFilter: NameFilter;
 	private requestRender: () => void;
+	private currentOnly: boolean;
+	private customTitle?: string;
 	private loading = false;
 	private loadProgress: { loaded: number; total: number } | null = null;
 	private showPath = false;
@@ -56,11 +58,20 @@ class SessionSelectorHeader implements Component {
 	private statusTimeout: ReturnType<typeof setTimeout> | null = null;
 	private showRenameHint = false;
 
-	constructor(scope: SessionScope, sortMode: SortMode, nameFilter: NameFilter, requestRender: () => void) {
+	constructor(
+		scope: SessionScope,
+		sortMode: SortMode,
+		nameFilter: NameFilter,
+		requestRender: () => void,
+		currentOnly = false,
+		customTitle?: string,
+	) {
 		this.scope = scope;
 		this.sortMode = sortMode;
 		this.nameFilter = nameFilter;
 		this.requestRender = requestRender;
+		this.currentOnly = currentOnly;
+		this.customTitle = customTitle;
 	}
 
 	setScope(scope: SessionScope): void {
@@ -118,7 +129,9 @@ class SessionSelectorHeader implements Component {
 	invalidate(): void {}
 
 	render(width: number): string[] {
-		const title = this.scope === "current" ? "Resume Session (Current Folder)" : "Resume Session (All)";
+		const title =
+			this.customTitle ??
+			(this.scope === "current" || this.currentOnly ? "Resume Session (Current Folder)" : "Resume Session (All)");
 		const leftText = theme.bold(title);
 
 		const sortLabel = this.sortMode === "threaded" ? "Threaded" : this.sortMode === "recent" ? "Recent" : "Fuzzy";
@@ -128,7 +141,12 @@ class SessionSelectorHeader implements Component {
 		const nameText = theme.fg("muted", "Name: ") + theme.fg("accent", nameLabel);
 
 		let scopeText: string;
-		if (this.loading) {
+		if (this.currentOnly) {
+			const progressText = this.loading
+				? ` (${this.loadProgress ? `${this.loadProgress.loaded}/${this.loadProgress.total}` : "..."})`
+				: "";
+			scopeText = `${theme.fg("accent", "◉ Current Folder")}${theme.fg("muted", progressText)}`;
+		} else if (this.loading) {
 			const progressText = this.loadProgress ? `${this.loadProgress.loaded}/${this.loadProgress.total}` : "...";
 			scopeText = `${theme.fg("muted", "○ Current Folder | ")}${theme.fg("accent", `Loading ${progressText}`)}`;
 		} else if (this.scope === "current") {
@@ -156,8 +174,9 @@ class SessionSelectorHeader implements Component {
 		} else {
 			const pathState = this.showPath ? "(on)" : "(off)";
 			const sep = theme.fg("muted", " · ");
-			const hint1 =
-				keyHint("tui.input.tab", "scope") + sep + theme.fg("muted", 're:<pattern> regex · "phrase" exact');
+			const hint1 = this.currentOnly
+				? theme.fg("muted", 're:<pattern> regex · "phrase" exact')
+				: keyHint("tui.input.tab", "scope") + sep + theme.fg("muted", 're:<pattern> regex · "phrase" exact');
 			const hint2Parts = [
 				keyHint("app.session.toggleSort", "sort"),
 				keyHint("app.session.toggleNamedFilter", "named"),
@@ -714,6 +733,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	private header: SessionSelectorHeader;
 	private keybindings: KeybindingsManager;
 	private scope: SessionScope = "current";
+	private readonly currentOnly: boolean;
 	private sortMode: SortMode = "threaded";
 	private nameFilter: NameFilter = "all";
 	private currentSessions: SessionInfo[] | null = null;
@@ -769,15 +789,25 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
 			showRenameHint?: boolean;
 			keybindings?: KeybindingsManager;
+			currentOnly?: boolean;
+			title?: string;
 		},
 		currentSessionFilePath?: string,
 	) {
 		super();
 		this.keybindings = options?.keybindings ?? KeybindingsManager.create();
+		this.currentOnly = options?.currentOnly ?? false;
 		this.currentSessionsLoader = currentSessionsLoader;
 		this.allSessionsLoader = allSessionsLoader;
 		this.requestRender = requestRender;
-		this.header = new SessionSelectorHeader(this.scope, this.sortMode, this.nameFilter, this.requestRender);
+		this.header = new SessionSelectorHeader(
+			this.scope,
+			this.sortMode,
+			this.nameFilter,
+			this.requestRender,
+			this.currentOnly,
+			options?.title,
+		);
 		const renameSession = options?.renameSession;
 		this.renameSession = renameSession;
 		this.canRename = !!renameSession;
@@ -1034,6 +1064,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	}
 
 	private toggleScope(): void {
+		if (this.currentOnly) return;
 		this.scope = this.scope === "current" ? "all" : "current";
 		const sessions = this.scope === "current" ? this.currentSessions : this.allSessions;
 		const loading = (this.scope === "current" ? this.currentLoad : this.allLoad) !== null;

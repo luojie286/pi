@@ -218,8 +218,12 @@ describe("ExtensionRunner", () => {
 		it("leaves Kasane panel bindings out of extension shortcut conflicts", async () => {
 			const extCode = `
 				export default function(pi) {
-					pi.registerShortcut("n", {
-						description: "Uses a default Kasane panel key",
+					pi.registerShortcut("a", {
+						description: "Uses a default Kasane panel add key",
+						handler: async () => {},
+					});
+					pi.registerShortcut("m", {
+						description: "Uses a default Kasane panel remove key",
 						handler: async () => {},
 					});
 					pi.registerShortcut("f7", {
@@ -235,7 +239,8 @@ describe("ExtensionRunner", () => {
 			const keybindings = { ...defaultKeybindings, "app.kasane.toggle": "f7" as KeyId };
 			const shortcuts = runner.getShortcuts(keybindings);
 
-			expect(shortcuts.has("n")).toBe(true);
+			expect(shortcuts.has("a")).toBe(true);
+			expect(shortcuts.has("m")).toBe(true);
 			expect(shortcuts.has("f7")).toBe(true);
 			expect(runner.getShortcutDiagnostics()).toEqual([]);
 		});

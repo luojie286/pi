@@ -7,7 +7,7 @@ import {
 import type { SessionInfo, SessionManager } from "../../../core/session-manager.ts";
 import { InteractiveMode, type InteractiveModeOptions } from "../interactive-mode.ts";
 import type { Identity } from "./registry.ts";
-import { initialStatus, type Update } from "./status.ts";
+import { initialStatus, label, type Update } from "./status.ts";
 import type { TerminalView } from "./terminal-gate.ts";
 
 export interface ManagedView {
@@ -17,7 +17,7 @@ export interface ManagedView {
 	resume(info: SessionInfo): void;
 	deleteBlockReason(path: string): string | undefined;
 	renameOpenSession(path: string, name: string): boolean;
-	close(all: boolean): void;
+	close(fromSignal: boolean): void;
 	restore(): void;
 	shortcuts(keys: KeyId[]): void;
 	update(event: Update): void;
@@ -56,6 +56,8 @@ export class Tab implements Identity {
 	readonly unsubscribe: () => void;
 	status = initialStatus();
 	toggleKeys: KeyId[] = [];
+	/** Manager-only title; never written to session_info. Undefined for temporary sessions. */
+	managerTitle?: string;
 	private loop?: Promise<void>;
 	private disposing?: Promise<void>;
 	private shell?: PromiseWithResolvers<void>;
@@ -112,6 +114,7 @@ export class Tab implements Identity {
 			} else if (event.type === "tool_execution_end") this.tools.delete(event.toolCallId);
 			hooks.update(event);
 		});
+		this.session.onToolLockWait = (state) => hooks.update({ type: "lock_wait", state });
 	}
 
 	get session() {
@@ -119,7 +122,7 @@ export class Tab implements Identity {
 	}
 	get title() {
 		// UUIDv7 prefixes repeat across sessions created close together.
-		return this.session.sessionName || this.id.slice(-8);
+		return this.managerTitle ?? (this.session.sessionName || this.id.slice(-8));
 	}
 	busy() {
 		return (
@@ -134,7 +137,10 @@ export class Tab implements Identity {
 		);
 	}
 	impact() {
-		const details = [this.title, `queue ${this.mode.pendingCount}`];
+		const details = [this.title];
+		if (this.mode.pendingCount > 0) details.push(`queue ${this.mode.pendingCount}`);
+		if (this.mode.hasDraft) details.push("unsent draft");
+		if (this.status.lock) details.push(label(this.status));
 		if (this.mode.hasDraft) details.push("unsent draft");
 		if (this.status.bash) details.push(`shell ${this.status.bash}`);
 		details.push(...this.tools.values());
@@ -157,6 +163,13 @@ export class Tab implements Identity {
 		if (this.session.isBashRunning) throw new Error("Shell is still running, try again later");
 	}
 
+	/** Native Esc semantics: restore queued input to this view's editor, abort the turn, keep the session. */
+	async interrupt() {
+		this.mode.interruptManaged();
+		this.session.abortBash();
+		await this.session.abort();
+	}
+
 	async dispose() {
 		if (this.disposing) return this.disposing;
 		await this.abort(true);
@@ -168,6 +181,7 @@ export class Tab implements Identity {
 		await this.loop;
 		this.unsubscribe();
 		this.session.extensionRunner.onPromptState = undefined;
+		this.session.onToolLockWait = undefined;
 		this.mode.stop("resume-hint");
 		await this.runtime.dispose();
 	}

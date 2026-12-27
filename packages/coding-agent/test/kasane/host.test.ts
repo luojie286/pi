@@ -1,8 +1,7 @@
 // vitest: isolated (InteractiveMode owns global theme and keybindings)
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as measureWindow } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { expect, it, vi } from "vitest";
 import {
@@ -11,20 +10,54 @@ import {
 } from "../../src/core/agent-session-runtime.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { KasaneHost } from "../../src/modes/interactive/kasane/host.ts";
+import { ManifestStore } from "../../src/modes/interactive/kasane/manifest.ts";
+import { label } from "../../src/modes/interactive/kasane/status.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
-import { createHarness, getAssistantTexts, getMessageText, type Harness } from "../suite/harness.ts";
+import { createHarness, getAssistantTexts, type Harness } from "../suite/harness.ts";
 import { FakeTerminal } from "./fake-terminal.ts";
 
 const toggle = "\x1b[17~";
-const up = "\x1b[A";
-const down = "\x1b[B";
 const enter = "\r";
+const esc = "\x1b";
+const tab = "\t";
+const down = "\x1b[B";
 const paste = (value: string) => `\x1b[200~${value}\x1b[201~`;
 
-async function startHost(storage: "memory" | "disk" = "memory") {
+function plain(chunks: string[]): string {
+	return chunks
+		.join("")
+		.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
+		.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
+function writeSeedSession(
+	root: string,
+	sessionDir: string,
+	text: string,
+	sessionName?: string,
+	timestamp = Date.now(),
+) {
+	const manager = SessionManager.create(root, sessionDir);
+	if (sessionName) manager.appendSessionInfo(sessionName);
+	manager.appendMessage({ role: "user", content: text, timestamp });
+	manager.appendMessage(fauxAssistantMessage(`reply to ${text}`));
+	return manager;
+}
+
+async function startHost(
+	options: {
+		storage?: "memory" | "disk";
+		firstSessionFrom?: (env: { cwd: string; sessionDir: string }) => SessionManager;
+		prepare?: (env: { cwd: string; sessionDir: string }) => Promise<void> | void;
+	} = {},
+) {
 	const cwd = mkdtempSync(join(tmpdir(), "kasane project "));
 	vi.stubEnv("PI_CODING_AGENT_DIR", cwd);
 	initTheme("dark");
+	const sessionDir = join(cwd, "session history");
+	mkdirSync(sessionDir, { recursive: true });
+	await options.prepare?.({ cwd, sessionDir });
+
 	const created: Harness[] = [];
 	const factory: CreateAgentSessionRuntimeFactory = async ({ sessionManager }) => {
 		const harness = await createHarness({
@@ -48,377 +81,776 @@ async function startHost(storage: "memory" | "disk" = "memory") {
 		cwd,
 		agentDir: cwd,
 		sessionManager:
-			storage === "memory" ? SessionManager.inMemory(cwd) : SessionManager.create(cwd, join(cwd, "session history")),
+			options.firstSessionFrom?.({ cwd, sessionDir }) ??
+			(options.storage === "disk" ? SessionManager.create(cwd, sessionDir) : SessionManager.inMemory(cwd)),
 	});
 	const device = new FakeTerminal();
 	const host = new KasaneHost(first, factory, device);
 	const send = (...keys: string[]) => {
 		for (const key of keys) device.input?.(key);
 	};
-	const active = () => host.rows().find((row) => row.active);
+	const activeRow = () => host.rows().find((row) => row.active);
+	const rowByTitle = (title: string) => host.rows().find((row) => row.title === title);
 	const ready = async (index: number) =>
 		vi.waitFor(
 			() => {
-				expect(active()?.status.phase).toBe("ready");
-				expect(active()?.id).toBe(created[index]?.session.sessionId);
+				const item = created[index];
+				expect(item).toBeDefined();
+				expect(host.foregroundSessionId).toBe(item.session.sessionId);
+				expect(host.foregroundStatus?.phase).toBe("ready");
 			},
-			{ timeout: 4000, interval: 10 },
+			{ timeout: 5000, interval: 10 },
 		);
+	const closePanel = () => {
+		if (host.panelOpen) send(esc);
+	};
+	const openFreshPanel = () => {
+		closePanel();
+		send(toggle);
+	};
+	/** Open a fresh panel and pick the unique row matching title (search then Enter). */
+	const openRow = (title: string) => {
+		openFreshPanel();
+		send("/", paste(title), enter, enter);
+	};
+	/** Leave a fresh panel open with a single matching row selected for action keys. */
+	const selectRow = (title: string) => {
+		openFreshPanel();
+		send("/", paste(title), enter);
+	};
+	const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
 	const before = process.listenerCount("SIGTERM");
 	const run = host.run({});
 	run.catch(() => {});
 	const cleanup = async () => {
 		await host.quit();
-		await run;
+		await run.catch(() => {});
 		for (const harness of created) harness.cleanup();
+		vi.unstubAllEnvs();
 		rmSync(cwd, { recursive: true, force: true });
 	};
 	try {
 		await Promise.race([
 			ready(0),
 			run.then(() => {
-				throw Error("host stopped");
+				throw Error("host stopped during startup");
 			}),
 		]);
-		return { created, host, send, ready, device, active, before, run, cleanup, cwd };
+		return {
+			cwd,
+			sessionDir,
+			created,
+			host,
+			device,
+			send,
+			ready,
+			activeRow,
+			rowByTitle,
+			openRow,
+			selectRow,
+			closePanel,
+			settle,
+			before,
+			run,
+			cleanup,
+		};
 	} catch (error) {
 		await cleanup();
 		throw error;
 	}
 }
 
-it("/resume opens the native picker and only deletes a closed session after confirmation", async () => {
-	const { cwd, host, device, created, send, ready, cleanup } = await startHost("disk");
+it("restores manifest at startup without starting runtimes, runs entries in background and keeps temporary sessions out of the panel", async () => {
+	let alphaManager: SessionManager | undefined;
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			alphaManager = writeSeedSession(cwd, sessionDir, "alpha question");
+			const beta = writeSeedSession(cwd, sessionDir, "beta question");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: alphaManager.getSessionFile()!, title: "Alpha Task" });
+			await store.add({ sessionFile: beta.getSessionFile()!, title: "Beta Task" });
+		},
+	});
+	const alphaGate = Promise.withResolvers<void>();
 	try {
-		const saved = SessionManager.create(cwd, created[0].sessionManager.getSessionDir());
-		saved.appendSessionInfo("DeleteFixture");
-		saved.appendMessage(fauxAssistantMessage("fixture"));
-		const file = saved.getSessionFile()!;
-		const openPicker = async () => {
-			device.writes = [];
-			send(paste("/resume"), enter);
-			await vi.waitFor(() => expect(device.writes.join("")).toContain("DeleteFixture"));
-			expect(device.writes.join("")).toContain("delete");
-		};
-		const confirmDelete = async () => {
-			device.writes = [];
-			send("\x04");
-			await vi.waitFor(() => expect(device.writes.join("")).toContain("Delete session?"));
-		};
+		expect(s.host.rows().map((r) => r.title)).toEqual(["Alpha Task", "Beta Task"]);
+		expect(s.host.rows().every((r) => r.status.phase === "not_started")).toBe(true);
+		expect(s.created).toHaveLength(1);
+		expect(s.host.foregroundSessionId).toBe(s.created[0].session.sessionId);
+		expect(s.activeRow()).toBeUndefined();
 
-		await openPicker();
-		await confirmDelete();
-		send("\x1b");
-		expect(existsSync(file)).toBe(true);
-		send(enter);
-		await ready(1);
-		expect(host.rows()).toHaveLength(2);
+		s.device.writes = [];
+		s.send(toggle);
+		await s.settle();
+		const panelText = plain(s.device.writes);
+		expect(panelText).toContain("Alpha Task");
+		expect(panelText).toContain("not started");
+		expect(panelText).toContain("read-only");
+		expect(panelText).not.toContain("writer");
+		s.send(esc);
+		expect(s.host.foregroundSessionId).toBe(s.created[0].session.sessionId);
 
-		// A background tab still owns this file. Renaming must update its live
-		// session, and selecting it again must not start another runtime.
-		send(toggle, up, enter);
-		await ready(0);
-		await openPicker();
-		device.writes = [];
-		send("\x04");
-		await vi.waitFor(() => expect(device.writes.join("")).toContain("still open"));
-		expect(existsSync(file)).toBe(true);
-		send("\x12", "X", enter);
-		await vi.waitFor(() => expect(created[1].session.sessionName).toContain("X"));
-		await vi.waitFor(() => expect(device.writes.join("")).toContain("DeleteFixture"));
-		send(enter);
-		await ready(1);
-		expect(created).toHaveLength(2);
+		s.openRow("Alpha Task");
+		await s.ready(1);
+		expect(s.activeRow()?.title).toBe("Alpha Task");
+		expect(s.created[1].session.sessionName).toBeUndefined();
+		expect(s.created[1].session.getActiveToolNames()).toContain("write");
+		expect(alphaManager?.getSessionName()).toBeUndefined();
 
-		send(toggle, "d");
-		await vi.waitFor(() => expect(host.rows()).toHaveLength(1));
-		expect(existsSync(file)).toBe(true);
-		await openPicker();
-		await confirmDelete();
-		send(enter);
-		await vi.waitFor(() => expect(existsSync(file)).toBe(false));
-		expect(host.rows()).toHaveLength(1);
-		expect(created.every((h) => h.faux.state.callCount === 0)).toBe(true);
-		send("\x1b");
+		s.created[1].setResponses([
+			async () => {
+				await alphaGate.promise;
+				return fauxAssistantMessage("alpha finished");
+			},
+		]);
+		s.send(paste("work on alpha"), enter);
+		await vi.waitFor(() => expect(s.activeRow()?.status.runOpen).toBe(true));
+
+		s.openRow("Beta Task");
+		await s.ready(2);
+		expect(s.rowByTitle("Beta Task")?.active).toBe(true);
+		expect(s.rowByTitle("Alpha Task")?.status.runOpen).toBe(true);
+
+		// /new opens a temporary session not shown in the list; Alpha keeps running.
+		s.send(paste("/new"), enter);
+		await s.ready(3);
+		expect(s.host.foregroundSessionId).toBe(s.created[3].session.sessionId);
+		expect(s.host.rows()).toHaveLength(2);
+		expect(s.activeRow()).toBeUndefined();
+		expect(s.rowByTitle("Alpha Task")?.status.runOpen).toBe(true);
+
+		alphaGate.resolve();
+		await vi.waitFor(() => expect(s.rowByTitle("Alpha Task")?.status.unread).toBe(true));
+		expect(getAssistantTexts(s.created[1])).toEqual(["alpha finished"]);
+		expect(s.host.foregroundSessionId).toBe(s.created[3].session.sessionId);
 	} finally {
-		await cleanup();
+		alphaGate.resolve();
+		await s.cleanup();
 	}
-}, 15000);
+}, 20000);
 
-it("restores native history once, previews references, and guards direct commands", async () => {
-	const { cwd, created, send, host, active, ready, device, cleanup } = await startHost("disk");
+it("maps the command-line startup session to its manifest entry when the file is listed", async () => {
+	let savedFile = "";
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const saved = writeSeedSession(cwd, sessionDir, "startup listed session", "CLI Session Name");
+			savedFile = saved.getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: savedFile, title: "Startup Bound Title" });
+		},
+		firstSessionFrom: () => SessionManager.open(savedFile),
+	});
 	try {
-		writeFileSync(join(cwd, "check list.md"), "confirmation only");
-		send(toggle, "f", paste("check list.md"), enter);
-		await ready(1);
-		const second = created[1];
-		expect(second.session.extensionRunner.getUIContext().getEditorText()).toContain('@"check list.md"');
-		expect(second.faux.state.callCount).toBe(0);
-		const shell = vi.spyOn(second.session, "executeBash");
-		const editor = second.session.extensionRunner.getUIContext();
-		for (const text of ["!echo blocked", "!!echo blocked", "/fork", "/clone", "/import missing.jsonl"]) {
+		expect(s.created).toHaveLength(1);
+		expect(s.host.rows()).toHaveLength(1);
+		expect(s.host.rows()[0]).toMatchObject({ title: "Startup Bound Title", active: true });
+		expect(s.host.rows()[0].status.phase).toBe("ready");
+		expect(s.created[0].session.sessionName).toBe("CLI Session Name");
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
+it("removes non-current entries by destroying the runtime, and removing current keeps the session unmanaged", async () => {
+	let alphaFile = "";
+	let betaFile = "";
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const a = writeSeedSession(cwd, sessionDir, "alpha remove test");
+			const b = writeSeedSession(cwd, sessionDir, "beta remove test");
+			alphaFile = a.getSessionFile()!;
+			betaFile = b.getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: alphaFile, title: "Alpha Remove" });
+			await store.add({ sessionFile: betaFile, title: "Beta Remove" });
+		},
+	});
+	try {
+		s.openRow("Alpha Remove");
+		await s.ready(1);
+		const alpha = s.created[1];
+		s.openRow("Beta Remove");
+		await s.ready(2);
+		const beta = s.created[2];
+		expect(s.activeRow()?.title).toBe("Beta Remove");
+
+		s.selectRow("Alpha Remove");
+		s.send("m");
+		await vi.waitFor(() => expect(s.host.rows()).toHaveLength(1));
+		await vi.waitFor(() => expect(alpha.session.isIdle).toBe(true));
+		expect(existsSync(alphaFile)).toBe(true);
+		expect(s.host.foregroundSessionId).toBe(beta.session.sessionId);
+		const onDisk = await SessionManager.list(s.cwd, s.sessionDir);
+		expect(onDisk.some((info) => info.path === alphaFile)).toBe(true);
+
+		s.selectRow("Beta Remove");
+		s.send("\x1b[3~"); // Delete key also removes
+		await vi.waitFor(() => expect(s.host.rows()).toHaveLength(0));
+		expect(s.host.foregroundSessionId).toBe(beta.session.sessionId);
+		expect(existsSync(betaFile)).toBe(true);
+
+		beta.setResponses([fauxAssistantMessage("still working after removal")]);
+		s.send(esc, paste("hello again"), enter);
+		await vi.waitFor(() => expect(getAssistantTexts(beta)).toContain("still working after removal"));
+		expect(s.host.rows()).toHaveLength(0);
+		expect(s.host.foregroundSessionId).toBe(beta.session.sessionId);
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
+it("adds only project sessions with conversation via A, and R changes manager title without touching sessionName", async () => {
+	let nativeFile = "";
+	let otherDir = "";
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const native = writeSeedSession(cwd, sessionDir, "body text for native", "NativeName");
+			nativeFile = native.getSessionFile()!;
+			const zero = SessionManager.create(cwd, sessionDir);
+			const headerOnly = join(sessionDir, "zero-message-session.jsonl");
+			const infoEntry = {
+				type: "session_info",
+				id: "info-1",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				name: "ZeroMessageSetup",
+			};
+			writeFileSync(headerOnly, `${JSON.stringify(zero.getHeader())}\n${JSON.stringify(infoEntry)}\n`);
+
+			otherDir = mkdtempSync(join(tmpdir(), "kasane other project "));
+			writeSeedSession(otherDir, join(otherDir, "sessions"), "OTHER_PROJECT_SECRET_TEXT");
+		},
+	});
+	try {
+		s.device.writes = [];
+		s.send(toggle, "a");
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("NativeName"));
+		const rendered = plain(s.device.writes);
+		expect(rendered).toContain("Add Session to Kasane");
+		expect(rendered).not.toContain("ZeroMessageSetup");
+		expect(rendered).not.toContain("OTHER_PROJECT_SECRET_TEXT");
+		expect(rendered).not.toContain("○ All");
+
+		s.device.writes = [];
+		s.send(tab);
+		await s.settle();
+		expect(plain(s.device.writes)).not.toContain("Resume Session (All)");
+		expect(plain(s.device.writes)).not.toContain("OTHER_PROJECT_SECRET_TEXT");
+
+		// Select the single matching session without relying on paste timing: filter with plain chars.
+		s.send(paste("NativeName"));
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("NativeName"));
+		s.device.writes = [];
+		s.send(enter); // Enter in selector submits selected session via tui.select.confirm
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("Manager title"));
+		s.device.writes = [];
+		s.send(paste("Managed One"), enter);
+		await vi.waitFor(() => expect(s.host.rows()).toHaveLength(1));
+		expect(s.host.rows()[0]).toMatchObject({ title: "Managed One" });
+		expect(s.host.rows()[0].status.phase).toBe("not_started");
+		expect(s.created).toHaveLength(1);
+		expect(SessionManager.open(nativeFile).getSessionName()).toBe("NativeName");
+
+		s.openRow("Managed One");
+		await s.ready(1);
+		expect(s.activeRow()?.title).toBe("Managed One");
+		expect(s.created[1].session.sessionName).toBe("NativeName");
+
+		s.device.writes = [];
+		s.send(toggle, "r");
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("rename title"));
+		for (let i = 0; i < 30; i++) s.send("\x1b[3~"); // forward-delete prefill at cursor 0
+		s.send(paste("Renamed Manager Title"), enter);
+		await vi.waitFor(() => expect(s.activeRow()?.title).toBe("Renamed Manager Title"));
+		expect(s.created[1].session.sessionName).toBe("NativeName");
+		expect(SessionManager.open(nativeFile).getSessionName()).toBe("NativeName");
+
+		// /resume Ctrl+R renames sessionName only; panel still shows manager title.
+		s.closePanel();
+		s.device.writes = [];
+		s.send(paste("/resume"), enter);
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("Resume Session"));
+		s.send(paste("NativeName"));
+		await s.settle();
+		s.device.writes = [];
+		s.send("\x12"); // Ctrl+R (app.session.rename)
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("Rename Session"));
+		for (let i = 0; i < 40; i++) s.send("\x1b[3~");
+		s.send(paste("Native Renamed"), enter);
+		await vi.waitFor(() => expect(s.created[1].session.sessionName).toBe("Native Renamed"));
+		s.send(esc);
+		await s.settle();
+		expect(s.rowByTitle("Renamed Manager Title")).toBeDefined();
+		expect(s.activeRow()?.title).toBe("Renamed Manager Title");
+	} finally {
+		await s.cleanup();
+		if (otherDir) rmSync(otherDir, { recursive: true, force: true });
+	}
+}, 20000);
+
+it("X interrupts like native Esc (restores queue to editor, aborts turn) and keeps the entry in the manifest", async () => {
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const m = writeSeedSession(cwd, sessionDir, "interrupt seed");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: m.getSessionFile()!, title: "Interruptible Task" });
+		},
+	});
+	try {
+		s.openRow("Interruptible Task");
+		await s.ready(1);
+		const tabItem = s.created[1];
+		tabItem.setResponses([
+			async (_, opts) => {
+				if (!opts?.signal?.aborted)
+					await new Promise<void>((resolve) =>
+						opts?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+					);
+				return fauxAssistantMessage("interrupted", { stopReason: "aborted" });
+			},
+		]);
+		s.send(paste("start long turn"), enter);
+		await vi.waitFor(() => expect(s.activeRow()?.status.runOpen).toBe(true));
+		s.send(paste("queued while streaming"), enter);
+		await vi.waitFor(() => expect(tabItem.session.pendingMessageCount).toBeGreaterThan(0));
+
+		s.selectRow("Interruptible Task");
+		s.send("x");
+		await vi.waitFor(() => expect(s.activeRow()?.status.lastResult).toBe("aborted"));
+		await vi.waitFor(() =>
+			expect(tabItem.session.extensionRunner.getUIContext().getEditorText()).toContain("queued while streaming"),
+		);
+		expect(s.host.rows()).toHaveLength(1);
+		expect(s.host.rows()[0].title).toBe("Interruptible Task");
+		s.send(esc);
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
+it("W toggles per-session manual read-only (default off) while all sessions keep write tools by default", async () => {
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const a = writeSeedSession(cwd, sessionDir, "readonly a");
+			const b = writeSeedSession(cwd, sessionDir, "readonly b");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: a.getSessionFile()!, title: "RO Alpha" });
+			await store.add({ sessionFile: b.getSessionFile()!, title: "RO Beta" });
+		},
+	});
+	try {
+		s.openRow("RO Alpha");
+		await s.ready(1);
+		const alpha = s.created[1];
+		expect(alpha.session.getActiveToolNames()).toContain("write");
+
+		s.selectRow("RO Beta");
+		s.send("w");
+		expect(s.rowByTitle("RO Beta")?.readOnly).toBe(true);
+		s.send(esc);
+
+		s.openRow("RO Beta");
+		await s.ready(2);
+		const beta = s.created[2];
+		expect(beta.session.getActiveToolNames()).not.toContain("write");
+		expect(alpha.session.getActiveToolNames()).toContain("write");
+
+		s.selectRow("RO Beta");
+		s.send("w");
+		await vi.waitFor(() => expect(s.rowByTitle("RO Beta")?.readOnly).toBe(false));
+		expect(beta.session.getActiveToolNames()).toContain("write");
+
+		s.selectRow("RO Alpha");
+		s.send("w");
+		expect(alpha.session.getActiveToolNames()).not.toContain("write");
+		s.send("w");
+		expect(alpha.session.getActiveToolNames()).toContain("write");
+		s.send(esc);
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
+it("/resume in manager mode is project-only, keeps running list entries alive, and opens selection as temporary session", async () => {
+	const alphaGate = Promise.withResolvers<void>();
+	let otherDir = "";
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const a = writeSeedSession(cwd, sessionDir, "alpha background runner");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: a.getSessionFile()!, title: "Resume Alpha" });
+			writeSeedSession(cwd, sessionDir, "FirstTempMarker");
+			writeSeedSession(cwd, sessionDir, "SecondTempMarker");
+			otherDir = mkdtempSync(join(tmpdir(), "kasane resume other "));
+			writeSeedSession(otherDir, join(otherDir, "sessions"), "OtherProjectOnlyMarker");
+		},
+	});
+	try {
+		s.openRow("Resume Alpha");
+		await s.ready(1);
+		const alpha = s.created[1];
+		alpha.setResponses([
+			async () => {
+				await alphaGate.promise;
+				return fauxAssistantMessage("alpha background done");
+			},
+		]);
+		s.send(paste("alpha run in background"), enter);
+		await vi.waitFor(() => expect(s.activeRow()?.status.runOpen).toBe(true));
+
+		const openResumeAndPick = async (marker: string) => {
+			s.device.writes = [];
+			s.send(paste("/resume"), enter);
+			await vi.waitFor(() => expect(plain(s.device.writes)).toContain("Resume Session (Current Folder)"));
+			await vi.waitFor(() => expect(plain(s.device.writes)).toContain(marker));
+			const beforePick = plain(s.device.writes);
+			expect(beforePick).not.toContain("Resume Session (All)");
+			expect(beforePick).not.toContain("OtherProjectOnlyMarker");
+			s.device.writes = [];
+			s.send(paste(marker), enter);
+			await s.settle();
+		};
+
+		await openResumeAndPick("FirstTempMarker");
+		await s.ready(2);
+		const firstTemp = s.created[2];
+		expect(s.host.rows()).toHaveLength(1);
+		expect(s.host.rows()[0].title).toBe("Resume Alpha");
+		expect(s.host.rows()[0].status.runOpen).toBe(true);
+
+		await openResumeAndPick("SecondTempMarker");
+		await s.ready(3);
+		expect(s.host.foregroundSessionId).toBe(s.created[3].session.sessionId);
+		expect(s.host.foregroundSessionId).not.toBe(firstTemp.session.sessionId);
+		expect(s.host.rows()).toHaveLength(1);
+		expect(s.host.rows()[0].status.runOpen).toBe(true);
+
+		// Fork/clone/import stay rejected; ! shell is not blocked by a global write owner.
+		const foreground = s.created[3].session;
+		const shell = vi
+			.spyOn(foreground, "executeBash")
+			.mockResolvedValue({ output: "ok", exitCode: 0, cancelled: false, truncated: false });
+		const editor = foreground.extensionRunner.getUIContext();
+		for (const text of ["/fork", "/clone", "/import missing.jsonl", "!echo allowed"]) {
 			editor.setEditorText(text);
-			send(enter);
+			s.send(enter);
+			await new Promise<void>((resolve) => setImmediate(resolve));
 		}
-		expect(shell).not.toHaveBeenCalled();
-		expect(host.rows()).toHaveLength(2);
-		expect(second.faux.state.callCount).toBe(0);
-		second.setResponses([fauxAssistantMessage("verification result")]);
-		send(paste("verify"), enter);
-		await vi.waitFor(() => expect(active()?.status.lastResult).toBe("ok"));
-		second.session.setSessionName("history check");
-		send(toggle, "d");
-		await vi.waitFor(() => expect(host.rows()).toHaveLength(1));
-		for (let i = 0; i < 2; i++) {
-			device.writes = [];
-			send(toggle, "h");
-			await vi.waitFor(() => expect(device.writes.join("")).toContain("project history"));
-			send(enter, enter);
-			await ready(2);
-			expect(active()?.title).toBe("history check");
-			expect(active()?.status.runOpen).toBe(false);
-			expect(created).toHaveLength(3);
-			expect(created[2].faux.state.callCount).toBe(0);
-			const messages = created[2].sessionManager.buildSessionContext().messages;
-			expect(messages.filter((m) => m.role === "user" || m.role === "assistant").map(getMessageText)).toEqual([
-				"verify",
-				"verification result",
-			]);
-			send(toggle, up, enter);
-			await ready(0);
-		}
-	} finally {
-		await cleanup();
-	}
-}, 15000);
+		expect(s.host.foregroundSessionId).toBe(foreground.sessionId);
+		expect(shell).toHaveBeenCalledWith("echo allowed", expect.anything(), expect.anything());
+		expect(s.host.rows()).toHaveLength(1);
 
-it("P0-04: waits through the provider retry, aborts a later attempt and keeps the session", async () => {
-	const { created, send, ready, host, cleanup } = await startHost();
-	try {
-		send(toggle, "n", enter);
-		await ready(1);
-		const a = created[0];
-		const transient = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
-		a.setResponses([transient(), fauxAssistantMessage("recovered"), transient()]);
-		const first = a.session.prompt("retry");
-		await vi.waitFor(() => expect(host.rows()[0].status.retrying).toBe(true), { interval: 5 });
-		expect(host.rows()[0].status.unread).toBe(false);
-		await first;
-		expect(host.rows()[0].status).toMatchObject({ unread: true, lastResult: "ok", retrying: false });
-		const next = a.session.prompt("abort");
-		await vi.waitFor(() => expect(host.rows()[0].status.retrying).toBe(true), { interval: 5 });
-		send(toggle, up, "x", "y");
-		await next;
-		expect(host.rows()[0].status.lastResult).toBe("aborted");
-		expect(host.rows()).toHaveLength(2);
+		alphaGate.resolve();
+		await vi.waitFor(() => expect(getAssistantTexts(alpha)).toContain("alpha background done"));
 	} finally {
-		await cleanup();
+		alphaGate.resolve();
+		await s.cleanup();
+		if (otherDir) rmSync(otherDir, { recursive: true, force: true });
 	}
-}, 15000);
+}, 20000);
 
-it("P0-02: restores the scrolled transcript and insertion point after a narrower resize", async () => {
-	const { created, send, ready, device, cleanup } = await startHost();
+it("P0-02: restores the scrolled transcript and insertion point of a manifest session after switching and resize", async () => {
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const a = writeSeedSession(cwd, sessionDir, "scroll a");
+			const b = writeSeedSession(cwd, sessionDir, "scroll b");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: a.getSessionFile()!, title: "Scroll Alpha" });
+			await store.add({ sessionFile: b.getSessionFile()!, title: "Scroll Beta" });
+		},
+	});
 	try {
-		const a = created[0];
+		s.openRow("Scroll Alpha");
+		await s.ready(1);
+		const a = s.created[1];
 		a.setResponses([fauxAssistantMessage(Array.from({ length: 48 }, (_, i) => `ROW-${i}-END`).join("\n\n"))]);
 		await a.session.prompt("long answer");
-		await vi.waitFor(() => expect(device.writes.join("")).toContain("ROW-47-END"));
-		device.writes = [];
-		// Wide characters make the insertion point differ from its cell column.
-		send(paste("草稿"), "\x1b[D", "\x1b[1;5H");
-		await vi.waitFor(() => expect(device.writes.join("")).toContain("ROW-0-END"));
-		send(toggle, "n", enter);
-		await ready(1);
-		device.columns = 58;
-		device.resize?.();
-		device.writes = [];
-		send(toggle, up, enter);
-		await ready(0);
-		expect(device.writes.join("")).toContain("ROW-0-END");
-		expect(device.writes.join("")).not.toContain("ROW-47-END");
-		// The insertion point must come back as a character index, not a column.
-		send("中");
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("ROW-47-END"));
+		s.device.writes = [];
+		s.send(paste("草稿"), "\x1b[D", "\x1b[1;5H");
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("ROW-0-END"));
+
+		s.openRow("Scroll Beta");
+		await s.ready(2);
+		s.device.columns = 58;
+		s.device.resize?.();
+		s.device.writes = [];
+		s.openRow("Scroll Alpha");
+		await s.ready(1);
+		expect(plain(s.device.writes)).toContain("ROW-0-END");
+		expect(plain(s.device.writes)).not.toContain("ROW-47-END");
+		s.send("中");
 		expect(a.session.extensionRunner.getUIContext().getEditorText()).toBe("草中稿");
 	} finally {
-		await cleanup();
+		await s.cleanup();
 	}
-}, 15000);
+}, 20000);
 
-it("runs independent full-screen views with a single input owner and cancels dialogs safely", async () => {
-	const { created, host, send, ready, device, active, before, run, cleanup } = await startHost();
-	const barrier = Promise.withResolvers<void>();
+it("/resume blocks deleting open sessions, allows deleting unstarted files and flags manifest entries unavailable until M removes them", async () => {
+	const baseTime = Date.now() - 120_000;
+	let openFile = "";
+	let unstartedFile = "";
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			// older => second in recent-first list, index 1
+			const openEntry = writeSeedSession(cwd, sessionDir, "open running file", undefined, baseTime);
+			openFile = openEntry.getSessionFile()!;
+			// newer => first in recent-first list, index 0
+			const unstarted = writeSeedSession(cwd, sessionDir, "unstarted listed file", undefined, baseTime + 60_000);
+			unstartedFile = unstarted.getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: unstartedFile, title: "Deletable Entry" });
+			await store.add({ sessionFile: openFile, title: "Started Entry" });
+		},
+	});
 	try {
-		const a = created[0];
-		a.setResponses([
-			async () => {
-				await barrier.promise;
-				return fauxAssistantMessage("result-A");
-			},
-		]);
-		send(paste("first"), enter);
-		await vi.waitFor(() => expect(active()?.status.runOpen).toBe(true));
-		send(paste("unsent draft"), toggle, "n", paste("check B"), enter);
-		await ready(1);
-		const b = created[1];
-		expect(b.session.sessionName).toBe("check B");
-		expect(b.faux.state.callCount).toBe(0);
-		expect(b.session.getActiveToolNames()).not.toContain("write");
-		b.setResponses([fauxAssistantMessage("result-B")]);
-		send(paste("second\nline"), enter);
-		await vi.waitFor(() => expect(getAssistantTexts(b)).toEqual(["result-B"]));
-		expect(b.faux.state.callCount).toEqual(1);
-		expect(getAssistantTexts(a)).toEqual([]);
-		const ui = a.session.extensionRunner.getUIContext();
-		const confirmation = ui.confirm("confirm-A", "allow?");
-		expect(host.rows()[0].status.waiting).toBe(true);
-		device.columns = 64;
-		device.resize?.();
-		send(toggle, up, enter);
-		await ready(0);
-		send("\x1b");
-		expect(await confirmation).toBe(false);
-		expect(ui.getEditorText()).toBe("unsent draft");
-		send(toggle, down, enter);
-		await ready(1);
-		device.writes = [];
-		barrier.resolve();
-		await vi.waitFor(() => expect(host.rows()[0].status.unread).toBe(true));
-		expect(getAssistantTexts(a)).toEqual(["result-A"]);
-		expect(device.writes.join("")).not.toContain("result-A");
-		expect(process.listenerCount("SIGTERM")).toBe(before + 1);
-		send(toggle, "w");
-		await vi.waitFor(() => expect(active()?.writer).toBe(true));
-		expect(a.session.getActiveToolNames()).not.toContain("write");
-		expect(b.session.getActiveToolNames()).toContain("write");
-		send("\x04");
-		await ready(0);
-		await vi.waitFor(() => expect(host.rows()).toHaveLength(1));
-		expect(active()?.writer).toBe(false);
-		expect(device.starts).toBe(1);
-		send(toggle, "\x1b");
-		ui.setEditorText("/kasane quit");
-		send(enter);
-		await new Promise<void>((resolve) => setImmediate(resolve));
-		send("y");
-		await run;
+		// Start the second entry (Started Entry) so its file belongs to a live runtime.
+		s.openRow("Started Entry");
+		await s.ready(1);
+
+		s.send(paste("/resume"), enter);
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("unstarted listed file"));
+		await s.settle();
+		expect(plain(s.device.writes)).toContain("open running file");
+
+		// First press Tab -> must stay in current scope (no All).
+		s.device.writes = [];
+		s.send(tab);
+		await s.settle();
+		expect(plain(s.device.writes)).not.toContain("Resume Session (All)");
+
+		// Index 1 is the open session (older modified). Navigate down to it and try Ctrl+D.
+		s.send(down);
+		await s.settle();
+		s.device.writes = [];
+		s.send("\x04");
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("open in Kasane"));
+		expect(existsSync(openFile)).toBe(true);
+
+		// Move up to index 0 (unstarted manifest entry) and delete its file via /resume.
+		s.send("\x1b[A");
+		await s.settle();
+		s.device.writes = [];
+		s.send("\x04");
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("Delete session?"));
+		s.send(enter);
+		await vi.waitFor(() => expect(existsSync(unstartedFile)).toBe(false), { timeout: 5000 });
+		await s.settle();
+		s.send(esc); // close /resume selector back to current session
+		await s.settle();
+
+		s.device.writes = [];
+		s.send(toggle);
+		await vi.waitFor(() => expect(s.rowByTitle("Deletable Entry")?.status.unavailable).toBe(true), {
+			timeout: 5000,
+		});
+		expect(s.host.rows()).toHaveLength(2); // not silently dropped from manifest
+		expect(label(s.rowByTitle("Deletable Entry")!.status)).toBe("unavailable");
+
+		// Remove unavailable entry with M; session list leaves only Started Entry.
+		s.selectRow("Deletable Entry");
+		s.send("m");
+		await vi.waitFor(() => expect(s.host.rows()).toHaveLength(1));
+		expect(s.host.rows()[0].title).toBe("Started Entry");
+		expect(existsSync(openFile)).toBe(true);
 	} finally {
-		barrier.resolve();
-		await cleanup();
+		await s.cleanup();
 	}
-	expect(device.stops).toBe(1);
-	expect(process.listenerCount("SIGTERM")).toBe(before);
-}, 15000);
+}, 20000);
 
-it("P0-05/06: rolls back a failed first frame and closes a busy child without stopping A", async () => {
-	const { created, send, device, host, ready, cleanup } = await startHost();
-	const release = Promise.withResolvers<void>();
+it("quits via native /quit or Ctrl+D, confirming once when any session is busy or has drafts and removing /kasane subcommands", async () => {
+	const within = <T>(p: Promise<T>, label: string) =>
+		Promise.race([
+			p,
+			new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`quit stage timed out: ${label}`)), 8000)),
+		]);
+	// Part 1: clean quit via Ctrl+D on empty editor without confirmation; removed subcommands warn instead.
+	const clean = await startHost({ storage: "disk" });
 	try {
-		const first = created[0];
-		first.setResponses([
-			async () => {
-				await release.promise;
-				return fauxAssistantMessage("A survived");
+		clean.device.writes = [];
+		clean.send(paste("/kasane quit"), enter);
+		await vi.waitFor(() => expect(plain(clean.device.writes)).toContain("Usage: /kasane"));
+		clean.device.writes = [];
+		clean.send(paste("/kasane new foo"), enter);
+		await vi.waitFor(() => expect(plain(clean.device.writes)).toContain("Usage: /kasane"));
+		expect(clean.created).toHaveLength(1);
+
+		clean.device.writes = [];
+		clean.send("\x04");
+		await within(clean.run, "part1 ctrl+d");
+		expect(plain(clean.device.writes)).not.toContain("Quit Pi?");
+	} finally {
+		await clean.cleanup();
+	}
+
+	// Part 2: draft in a background manifest entry triggers confirmation once; Esc cancels; y accepts.
+	const draftHost = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const m = writeSeedSession(cwd, sessionDir, "draft task seed");
+			const m2 = writeSeedSession(cwd, sessionDir, "clean entry seed");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: m.getSessionFile()!, title: "Draft Task" });
+			await store.add({ sessionFile: m2.getSessionFile()!, title: "Clean Entry" });
+		},
+	});
+	try {
+		draftHost.openRow("Draft Task");
+		await draftHost.ready(1);
+		draftHost.send(paste("unsent draft"));
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		draftHost.openRow("Clean Entry");
+		await draftHost.ready(2);
+
+		draftHost.device.writes = [];
+		draftHost.send(paste("/quit"), enter);
+		await vi.waitFor(() => expect(plain(draftHost.device.writes)).toContain("Quit Pi?"));
+		draftHost.send(esc);
+		await draftHost.settle();
+		expect(draftHost.created[1].session.extensionRunner.getUIContext().getEditorText()).toBe("unsent draft");
+
+		draftHost.device.writes = [];
+		draftHost.send(paste("/quit"), enter);
+		await vi.waitFor(() => expect(plain(draftHost.device.writes)).toContain("Quit Pi?"));
+		draftHost.send("y");
+		await within(draftHost.run, "part2 y confirm");
+	} finally {
+		await draftHost.cleanup();
+	}
+
+	// Part 3: busy background manifest session triggers confirmation on Ctrl+D; y disposes everything.
+	const busyHost = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const m = writeSeedSession(cwd, sessionDir, "busy on quit");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: m.getSessionFile()!, title: "Busy Task" });
+		},
+	});
+	const busyGate = Promise.withResolvers<void>();
+	try {
+		busyHost.openRow("Busy Task");
+		await busyHost.ready(1);
+		busyHost.created[1].setResponses([
+			async (_, opts) => {
+				if (!opts?.signal?.aborted)
+					await Promise.race([
+						busyGate.promise,
+						new Promise<void>((resolve) =>
+							opts?.signal?.addEventListener("abort", () => resolve(), { once: true }),
+						),
+					]);
+				return fauxAssistantMessage("done", { stopReason: opts?.signal?.aborted ? "aborted" : "stop" });
 			},
 		]);
-		send(paste("keep working"), enter);
-		await vi.waitFor(() => expect(host.rows()[0].status.runOpen).toBe(true));
-		const original = device.write.bind(device);
+		busyHost.send(paste("keep busy"), enter);
+		await vi.waitFor(() => expect(busyHost.rowByTitle("Busy Task")?.status.runOpen).toBe(true));
+		busyHost.send(paste("/new"), enter);
+		await busyHost.ready(2);
+		busyHost.device.writes = [];
+		busyHost.send("\x04");
+		await vi.waitFor(() => expect(plain(busyHost.device.writes)).toContain("Quit Pi?"));
+		busyHost.send("y");
+		await within(busyHost.run, "part3 y confirm");
+		expect(busyHost.device.stops).toBe(1);
+		expect(process.listenerCount("SIGTERM")).toBe(busyHost.before);
+	} finally {
+		busyGate.resolve();
+		await busyHost.cleanup();
+	}
+}, 30000);
+
+it("switches repeatedly across started manifest entries with one terminal owner and no leaked listeners or timers", async () => {
+	const listeners = () =>
+		["SIGTERM", "SIGHUP", "exit", "uncaughtException"].map((event) => process.listenerCount(event));
+	const preStartBaseline = listeners();
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			for (const title of ["Cycle One", "Cycle Two", "Cycle Three"]) {
+				const m = writeSeedSession(cwd, sessionDir, `seed ${title}`);
+				await store.add({ sessionFile: m.getSessionFile()!, title });
+			}
+		},
+	});
+	const intervals = vi.spyOn(globalThis, "setInterval");
+	const cleared = vi.spyOn(globalThis, "clearInterval");
+	let steadyBaseline: number[] = [];
+	try {
+		s.openRow("Cycle One");
+		await s.ready(1);
+		s.openRow("Cycle Two");
+		await s.ready(2);
+		s.openRow("Cycle Three");
+		await s.ready(3);
+		await s.settle();
+		steadyBaseline = listeners();
+		const activeTitle = () => s.activeRow()?.title;
+		for (let i = 0; i < 60; i++) {
+			s.send(toggle, down, enter);
+		}
+		expect(s.host.rows().filter((r) => r.active)).toHaveLength(1);
+		expect(activeTitle()).toBeDefined();
+		expect(listeners()).toEqual(steadyBaseline);
+		expect(s.device.starts).toBe(1);
+		expect(s.created).toHaveLength(4); // 3 started runtimes + initial temp (disposed); no extra runtimes per switch
+		const stopped = new Set(cleared.mock.calls.map(([timer]) => timer));
+		for (const timer of intervals.mock.results) {
+			if (timer.type === "return") expect(stopped.has(timer.value)).toBe(true);
+		}
+	} finally {
+		await s.cleanup();
+	}
+	await vi.waitFor(() => expect(listeners()).toEqual(preStartBaseline));
+}, 30000);
+
+it("P0-05/06: rolls back a failed open frame without losing manifest entries or breaking foreground", async () => {
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const a = writeSeedSession(cwd, sessionDir, "stable first");
+			const b = writeSeedSession(cwd, sessionDir, "fails mount");
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: a.getSessionFile()!, title: "Stable Entry" });
+			await store.add({ sessionFile: b.getSessionFile()!, title: "Flaky Entry" });
+		},
+	});
+	try {
+		s.openRow("Stable Entry");
+		await s.ready(1);
+		const first = s.created[1];
+		const original = s.device.write.bind(s.device);
 		let failed = false;
-		vi.spyOn(device, "write").mockImplementation((data) => {
+		vi.spyOn(s.device, "write").mockImplementation((data) => {
 			if (!failed && data.includes("\x1b[?1049h")) {
 				failed = true;
 				throw Error("injected mount failure");
 			}
 			original(data);
 		});
-		send(toggle, "n", enter);
+		s.openRow("Flaky Entry");
 		await vi.waitFor(() => {
 			expect(failed).toBe(true);
-			expect(host.rows()).toHaveLength(1);
+			expect(s.host.foregroundSessionId).toBe(first.session.sessionId);
 		});
-		await ready(0);
-		send(toggle, "n", enter);
-		await ready(2);
-		const b = created[2];
-		b.setResponses([
-			async (_, options) => {
-				if (!options?.signal?.aborted)
-					await new Promise<void>((resolve) =>
-						options?.signal?.addEventListener("abort", () => resolve(), { once: true }),
-					);
-				return fauxAssistantMessage("aborted", { stopReason: "aborted" });
-			},
-		]);
-		send(paste("do work"), enter);
-		await vi.waitFor(() => expect(b.faux.state.callCount).toBe(1));
-		send(toggle, "d", "y");
-		await ready(0);
-		await vi.waitFor(() => expect(host.rows()).toHaveLength(1));
-		expect(first.session.isIdle).toBe(false);
-		release.resolve();
-		await vi.waitFor(() => expect(getAssistantTexts(first)).toEqual(["A survived"]));
+		expect(
+			s.host
+				.rows()
+				.map((r) => r.title)
+				.sort(),
+		).toEqual(["Flaky Entry", "Stable Entry"]);
+		expect(s.host.rows().every((r) => r.status.phase !== "opening")).toBe(true);
 	} finally {
-		release.resolve();
-		await cleanup();
+		await s.cleanup();
 	}
-}, 15000);
-
-it("P0-12: uses one terminal across 100 handoffs and 20 create-close cycles", async () => {
-	const { created, host, send, ready, device, before, cleanup } = await startHost();
-	const listeners = () =>
-		["SIGTERM", "SIGHUP", "exit", "uncaughtException"].map((event) => process.listenerCount(event));
-	const baseline = listeners();
-	const intervals = vi.spyOn(globalThis, "setInterval");
-	const cleared = vi.spyOn(globalThis, "clearInterval");
-	async function idle() {
-		const cpu = process.cpuUsage();
-		const start = performance.now();
-		await measureWindow(500);
-		const usage = process.cpuUsage(cpu);
-		return {
-			rssMiB: Math.round(process.memoryUsage.rss() / 1048576),
-			cpuPercent: (usage.user + usage.system) / (10 * (performance.now() - start)),
-			listeners: listeners(),
-		};
-	}
-	try {
-		const single = await idle();
-		for (let i = 1; i <= 4; i++) {
-			send(toggle, "n", enter);
-			await ready(i);
-		}
-		const five = await idle();
-		const durations: number[] = [];
-		for (let i = 0; i < 110; i++) {
-			device.writes = [];
-			send(toggle, down);
-			const start = performance.now();
-			send(enter);
-			if (i >= 10) durations.push(performance.now() - start);
-			expect(device.writes.join("")).toContain("\x1b[?1049h");
-			expect(listeners()).toEqual(baseline);
-		}
-		console.log("Kasane measurements", { single, five, p95Ms: durations.sort((a, b) => a - b)[94] });
-		for (let count = 4; count > 0; count--) {
-			send(toggle, "d");
-			await vi.waitFor(() => expect(host.rows()).toHaveLength(count), { interval: 10 });
-		}
-		await ready(0);
-		for (let i = 5; i <= 20; i++) {
-			send(toggle, "n", enter);
-			await ready(i);
-			send(toggle, "d");
-			await vi.waitFor(() => expect(host.rows()).toHaveLength(1), { interval: 10 });
-		}
-		expect(created.every((h) => h.faux.state.callCount === 0)).toBe(true);
-		const stopped = new Set(cleared.mock.calls.map(([timer]) => timer));
-		for (const timer of intervals.mock.results) {
-			if (timer.type === "return") expect(stopped.has(timer.value)).toBe(true);
-		}
-		expect(listeners()).toEqual(baseline);
-		expect(device.starts).toBe(1);
-	} finally {
-		await cleanup();
-	}
-	expect(process.listenerCount("SIGTERM")).toBe(before);
-}, 30000);
+}, 20000);

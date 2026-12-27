@@ -4,11 +4,22 @@
 
 ### Added
 
-- Added [Kasane](docs/kasane.md) for concurrent fullscreen conversations, independent drafts, and explicit write access transfers.
+- Added [Kasane](docs/kasane.md) for concurrent fullscreen conversations and independent drafts, managed through a per-project session list stored in `<agentDir>/kasane/` with manager-only titles, on-demand runtimes, background execution, and manual read-only toggles.
+- Added per-file and project-level shell locks shared across Kasane sessions (FIFO, abortable, 60s default timeout returning errors to the model).
+
+### Changed
+
+- Changed Kasane panel actions: `Enter` opens or switches to a listed item, `A` adds an existing project session with a manager title, `R` renames the manager title only, `W` toggles manual read-only (off by default), `X` interrupts like Esc restoring queued input to that session's editor, and `M`/`Delete` removes from the list without deleting session files.
+- Changed `/resume` in Kasane to show only current-project sessions without an `All` scope, keep listed sessions running in the background, and open non-listed selections as temporary foreground sessions.
+
+### Removed
+
+- Removed the global single-writer tool restriction and write-access transfer in Kasane.
+- Removed `/kasane new`, `/kasane quit` and the Kasane `N` (new), `H` (history), and `F` (reference file) actions, along with `app.kasane.create`, `app.kasane.close`, `app.kasane.history`, `app.kasane.writer`, and `app.kasane.document` keybindings (`app.kasane.close` is replaced by `app.kasane.remove` and `app.kasane.writer` by `app.kasane.readOnly`).
 
 ### Fixed
 
-- Fixed `/resume` in Kasane so the native selector offers deletion and rename while protecting sessions open in other tabs.
+- Fixed `/resume` in Kasane so the native selector offers deletion and rename while protecting sessions with live runtimes.
 - Fixed MCP tools loaded by `tool_search` being dropped on resume and `/reload` when an extension deactivates only its own tool at `session_start`, as pi-web-access and pi-subagents do in `toolActivation: "auto"` mode ([#11996](https://github.com/earendil-works/pi/issues/11996))
 - Fixed the standalone binary failing to resolve extension npm dependencies whose entry point is declared in `package.json` `main` or `exports` (for example `shiki`, `yaml`, `graceful-fs`), including imports made from inside other dependencies ([#12012](https://github.com/earendil-works/pi/issues/12012))
 - Fixed the find tool returning no results for patterns starting with `./`, such as `./src/*.ts` ([#12020](https://github.com/earendil-works/pi/issues/12020))

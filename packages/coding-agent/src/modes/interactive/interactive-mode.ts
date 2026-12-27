@@ -117,6 +117,7 @@ import {
 } from "../../core/session-cwd.ts";
 import {
 	type SessionEntry,
+	type SessionInfo,
 	SessionManager,
 	sessionEntryToContextMessages,
 	type UsageEntry,
@@ -135,7 +136,7 @@ import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../.
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 import { ensurePngTranscoder } from "../../utils/image-convert.ts";
-import { getCwdRelativePath, shortenHomePath } from "../../utils/paths.ts";
+import { canonicalizePath, getCwdRelativePath, getPathComparisonKey, shortenHomePath } from "../../utils/paths.ts";
 import { getPiUserAgent } from "../../utils/pi-user-agent.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
@@ -823,8 +824,7 @@ export class InteractiveMode {
 			...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
 		}));
 
-		if (this.options.managed)
-			slashCommands.push({ name: "kasane", description: "Manage sessions · new [name] · quit" });
+		if (this.options.managed) slashCommands.push({ name: "kasane", description: "Open the Kasane session manager" });
 		// Convert extension commands to SlashCommand format
 		const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
 		const extensionCommands: SlashCommand[] = this.session.extensionRunner
@@ -6004,28 +6004,58 @@ export class InteractiveMode {
 	}
 
 	showSessionSelector(): void {
+		this.openSessionSelector();
+	}
+
+	/** Open the project-only session picker for Kasane's A (add to manager list) flow. */
+	pickSession(options: {
+		onSelect: (info: SessionInfo) => void;
+		filter?: (info: SessionInfo) => boolean;
+		title?: string;
+	}): void {
+		this.openSessionSelector(options);
+	}
+
+	private openSessionSelector(pick?: {
+		onSelect: (info: SessionInfo) => void;
+		filter?: (info: SessionInfo) => boolean;
+		title?: string;
+	}): void {
 		const managed = this.options.managed;
 		if (managed && !this.sessionManager.isPersisted()) {
 			this.showWarning("Cannot restore history sessions in --no-session mode");
 			return;
 		}
+		const cwd = this.sessionManager.getCwd();
+		const sessionDir = this.sessionManager.getSessionDir();
+		const rootKey = getPathComparisonKey(canonicalizePath(cwd));
+		const currentLoader = (_onProgress?: unknown, signal?: AbortSignal) =>
+			SessionManager.list(cwd, sessionDir, undefined, signal).then((list) =>
+				list.filter(
+					(info) =>
+						!!info.cwd &&
+						getPathComparisonKey(canonicalizePath(info.cwd)) === rootKey &&
+						(pick?.filter ? pick.filter(info) : true),
+				),
+			);
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(
-				(onProgress, signal) =>
-					SessionManager.list(
-						this.sessionManager.getCwd(),
-						this.sessionManager.getSessionDir(),
-						onProgress,
-						signal,
-					),
-				(onProgress, signal) =>
-					this.sessionManager.usesDefaultSessionDir()
-						? SessionManager.listAll(onProgress, signal)
-						: SessionManager.listAll(this.sessionManager.getSessionDir(), onProgress, signal),
+				managed ? currentLoader : (onProgress, signal) => SessionManager.list(cwd, sessionDir, onProgress, signal),
+				managed
+					? currentLoader
+					: (onProgress, signal) =>
+							this.sessionManager.usesDefaultSessionDir()
+								? SessionManager.listAll(onProgress, signal)
+								: SessionManager.listAll(sessionDir, onProgress, signal),
 				async (sessionPath, info) => {
 					done();
 					// The native picker owns history actions. Only the host can activate
 					// a managed session without replacing the current runtime.
+					if (pick) {
+						pick.onSelect(info);
+						this.ui.requestRender();
+						return;
+					}
 					if (managed) {
 						managed.resume(info);
 						this.ui.requestRender();
@@ -6043,15 +6073,19 @@ export class InteractiveMode {
 				() => this.ui.requestRender(),
 				{
 					deleteBlockReason: managed?.deleteBlockReason,
-					renameSession: async (sessionFilePath: string, nextName: string | undefined) => {
-						const next = (nextName ?? "").trim();
-						if (!next) return;
-						if (managed?.renameOpenSession(sessionFilePath, next)) return;
-						const mgr = SessionManager.open(sessionFilePath);
-						mgr.appendSessionInfo(next);
-					},
-					showRenameHint: true,
+					renameSession: pick
+						? undefined
+						: async (sessionFilePath: string, nextName: string | undefined) => {
+								const next = (nextName ?? "").trim();
+								if (!next) return;
+								if (managed?.renameOpenSession(sessionFilePath, next)) return;
+								const mgr = SessionManager.open(sessionFilePath);
+								mgr.appendSessionInfo(next);
+							},
+					showRenameHint: !pick,
 					keybindings: this.keybindings,
+					currentOnly: !!managed,
+					title: pick?.title,
 				},
 
 				this.sessionManager.getSessionFile(),
@@ -7418,7 +7452,7 @@ export class InteractiveMode {
 	}
 
 	private rejectReplacement() {
-		this.showWarning("Kasane does not replace the active session. Use /kasane new or /resume");
+		this.showWarning("Kasane does not replace sessions this way. Use the manager panel, /new or /resume");
 		return { cancelled: true };
 	}
 
@@ -7467,6 +7501,24 @@ export class InteractiveMode {
 		this.bashComponent?.setAnimating(true);
 		this.ui.invalidate();
 		this.ui.renderNow(true);
+	}
+
+	/** Mirrors native Esc (restore queued input to this view's editor, abort turn/shell) and closes dialogs. */
+	interruptManaged(): void {
+		for (const cancel of [...this.cancelDialogs].reverse()) cancel();
+		if (
+			this.session.isStreaming ||
+			this.session.pendingMessageCount > 0 ||
+			this.compactionQueuedMessages.length > 0
+		) {
+			this.restoreQueuedMessagesToEditor({ abort: true });
+		} else if (this.session.isBashRunning) {
+			this.session.abortBash();
+		} else {
+			void this.session.abort();
+		}
+		this.pendingUserInputs = [];
+		this.updatePendingMessagesDisplay();
 	}
 
 	cancelManagedInput(closing: boolean) {

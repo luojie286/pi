@@ -57,6 +57,7 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import type { LockWaitState } from "../modes/interactive/kasane/locks.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -149,6 +150,7 @@ import {
 } from "./system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
+import { resolveToCwd } from "./tools/path-utils.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
 import {
@@ -261,6 +263,19 @@ function withoutDeletedHeaders(headers: ProviderHeaders | undefined): Record<str
 	return headers
 		? Object.fromEntries(Object.entries(headers).filter((entry): entry is [string, string] => entry[1] !== null))
 		: undefined;
+}
+
+/** Per-file and shell locks wrapping built-in mutating tool execution. */
+export interface SessionToolLocks {
+	withFileLock<T>(
+		path: string,
+		options: { signal?: AbortSignal; onWait?: (state: LockWaitState) => void },
+		fn: () => T | Promise<T>,
+	): Promise<T>;
+	withShellLock<T>(
+		options: { signal?: AbortSignal; onWait?: (state: LockWaitState) => void },
+		fn: () => T | Promise<T>,
+	): Promise<T>;
 }
 
 export interface AgentSessionConfig {
@@ -1602,6 +1617,46 @@ export class AgentSession {
 	// so returning write access cannot enable tools excluded by CLI options.
 	private toolFilter?: (name: string, builtin: boolean) => boolean;
 	private unrestrictedTools?: string[];
+	private _toolLocks?: SessionToolLocks;
+	/** Reports file/shell lock queue transitions to the host UI. */
+	onToolLockWait?: (state: LockWaitState) => void;
+
+	/** Set or clear file/shell locks. Installed per session and re-applied on reload. */
+	setToolLocks(locks?: SessionToolLocks): void {
+		if (this._toolLocks === locks) return;
+		this._toolLocks = locks;
+		this._refreshToolRegistry();
+	}
+
+	private _wrapToolWithLocks(tool: AgentTool): AgentTool {
+		if (!this._toolLocks) return tool;
+		if (tool.name === "write" || tool.name === "edit") {
+			return {
+				...tool,
+				execute: (toolCallId, params, signal, onUpdate) => {
+					const locks = this._toolLocks;
+					if (!locks) return tool.execute(toolCallId, params, signal, onUpdate);
+					const path = resolveToCwd((params as { path: string }).path, this._cwd);
+					return locks.withFileLock(path, { signal, onWait: (state) => this.onToolLockWait?.(state) }, () =>
+						tool.execute(toolCallId, params, signal, onUpdate),
+					);
+				},
+			};
+		}
+		if (tool.name === "bash" || tool.name === "powershell") {
+			return {
+				...tool,
+				execute: (toolCallId, params, signal, onUpdate) => {
+					const locks = this._toolLocks;
+					if (!locks) return tool.execute(toolCallId, params, signal, onUpdate);
+					return locks.withShellLock({ signal, onWait: (state) => this.onToolLockWait?.(state) }, () =>
+						tool.execute(toolCallId, params, signal, onUpdate),
+					);
+				},
+			};
+		}
+		return tool;
+	}
 
 	// Extensions such as pi-web-access and pi-subagents read, modify and
 	// write back the selection during session_start. Let them edit the
@@ -3761,7 +3816,7 @@ export class AgentSession {
 			runner,
 		);
 
-		const toolRegistry = new Map(wrappedBuiltInTools.map((tool) => [tool.name, tool]));
+		const toolRegistry = new Map(wrappedBuiltInTools.map((tool) => [tool.name, this._wrapToolWithLocks(tool)]));
 		for (const tool of wrappedExtensionTools as AgentTool[]) {
 			toolRegistry.set(tool.name, tool);
 		}
@@ -4072,21 +4127,29 @@ export class AgentSession {
 		const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
 
 		try {
-			const result = await executeBashWithOperations(
-				resolvedCommand,
-				this.sessionManager.getCwd(),
-				options?.operations ?? createLocalBashOperations({ shellPath }),
-				{
-					onChunk: (delta) => {
-						onChunk?.(delta);
-						this._emit({ type: "bash_execution_update", id: options?.id, delta });
+			const run = async () => {
+				const result = await executeBashWithOperations(
+					resolvedCommand,
+					this.sessionManager.getCwd(),
+					options?.operations ?? createLocalBashOperations({ shellPath }),
+					{
+						onChunk: (delta) => {
+							onChunk?.(delta);
+							this._emit({ type: "bash_execution_update", id: options?.id, delta });
+						},
+						signal: abortController.signal,
 					},
-					signal: abortController.signal,
-				},
-			);
-
-			this.recordBashResult(command, result, options);
-			return result;
+				);
+				this.recordBashResult(command, result, options);
+				return result;
+			};
+			if (this._toolLocks) {
+				return await this._toolLocks.withShellLock(
+					{ signal: abortController.signal, onWait: (state) => this.onToolLockWait?.(state) },
+					run,
+				);
+			}
+			return await run();
 		} finally {
 			this._bashAbortControllers.delete(abortController);
 		}

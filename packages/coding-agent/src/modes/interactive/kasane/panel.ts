@@ -15,22 +15,21 @@ export interface Row {
 	title: string;
 	model: string;
 	status: Status;
-	writer: boolean;
+	readOnly: boolean;
 	active: boolean;
 }
 
 export type Action =
-	| { kind: "dismiss" | "history" }
-	| { kind: "create" | "document"; value: string }
+	| { kind: "dismiss" | "add" }
 	| { kind: "rename"; id: string; value: string }
-	| { kind: "activate" | "abort" | "close" | "writer"; id: string };
+	| { kind: "activate" | "abort" | "remove" | "readOnly"; id: string };
 
 interface PanelOptions {
 	keys: KeybindingsManager;
 	rows: () => Row[];
 	height: () => number;
 	dispatch: (action: Action) => void;
-	history?: boolean;
+	foreground?: () => string;
 }
 
 export function clean(value: string) {
@@ -42,11 +41,15 @@ function column(text: string, width: number) {
 	return part + " ".repeat(Math.max(0, width - visibleWidth(part)));
 }
 
+type Entry =
+	| { mode: "search" | "rename"; input: Input; id?: string }
+	| { mode: "title"; input: Input; submit: (value: string) => void };
+
 export class Panel implements Component {
 	private readonly options: PanelOptions;
 	private selection?: string;
 	private filter = "";
-	private entry?: { mode: "search" | "rename" | "document" | "create"; input: Input; id?: string };
+	private entry?: Entry;
 	private confirmation?: { message: string; accept: () => void };
 
 	constructor(options: PanelOptions) {
@@ -60,6 +63,14 @@ export class Panel implements Component {
 		this.confirmation = { message, accept };
 	}
 
+	/** Prompt for a manager title (used after picking a session in the add flow). */
+	promptTitle(placeholder: string, submit: (value: string) => void) {
+		this.confirmation = undefined;
+		const input = new Input({ prompt: "Manager title › ", placeholder });
+		input.focused = true;
+		this.entry = { mode: "title", input, submit };
+	}
+
 	invalidate() {
 		this.entry?.input.invalidate();
 	}
@@ -71,7 +82,7 @@ export class Panel implements Component {
 	}
 
 	handleInput(data: string) {
-		const { keys, dispatch, history } = this.options;
+		const { keys, dispatch } = this.options;
 		if (keys.matches(data, "tui.select.cancel")) return dispatch({ kind: "dismiss" });
 		if (this.confirmation) {
 			if (keys.matches(data, "app.kasane.accept")) this.confirmation.accept();
@@ -83,9 +94,11 @@ export class Panel implements Component {
 				const value = clean(entry.input.getValue());
 				this.entry = undefined;
 				if (entry.mode === "search") return;
-				if (entry.mode === "rename") {
-					if (value && entry.id) dispatch({ kind: "rename", value, id: entry.id });
-				} else if (value || entry.mode === "create") dispatch({ kind: entry.mode, value });
+				if (entry.mode === "title") {
+					entry.submit(value);
+					return;
+				}
+				if (value && entry.id) dispatch({ kind: "rename", value, id: entry.id });
 			} else {
 				entry.input.handleInput(data);
 				if (entry.mode === "search") this.filter = entry.input.getValue();
@@ -102,21 +115,17 @@ export class Panel implements Component {
 		}
 		if (id && keys.matches(data, "tui.select.confirm")) return dispatch({ kind: "activate", id });
 		if (keys.matches(data, "app.kasane.search")) this.begin("search", "search", this.filter);
-		else if (!history) {
-			if (keys.matches(data, "app.kasane.create")) this.begin("create", "new session");
-			else if (keys.matches(data, "app.kasane.history")) dispatch({ kind: "history" });
-			else if (keys.matches(data, "app.kasane.document"))
-				this.begin("document", "new session referencing a project file");
-			else if (id) {
-				if (keys.matches(data, "app.kasane.rename")) this.begin("rename", "rename", rows[index].title);
-				else if (keys.matches(data, "app.kasane.abort")) dispatch({ kind: "abort", id });
-				else if (keys.matches(data, "app.kasane.close")) dispatch({ kind: "close", id });
-				else if (keys.matches(data, "app.kasane.writer")) dispatch({ kind: "writer", id });
-			}
+		else if (keys.matches(data, "app.kasane.add")) dispatch({ kind: "add" });
+		else if (id) {
+			if (keys.matches(data, "app.kasane.rename")) this.begin("rename", "rename title", rows[index].title);
+			else if (keys.matches(data, "app.kasane.abort")) dispatch({ kind: "abort", id });
+			else if (keys.matches(data, "app.kasane.remove") || keys.matches(data, "tui.editor.deleteCharForward"))
+				dispatch({ kind: "remove", id });
+			else if (keys.matches(data, "app.kasane.readOnly")) dispatch({ kind: "readOnly", id });
 		}
 	}
 
-	private begin(mode: "search" | "rename" | "create" | "document", prompt: string, value = "") {
+	private begin(mode: "search" | "rename", prompt: string, value = "") {
 		const input = new Input({ prompt: `${prompt} › ` });
 		input.setValue(value);
 		input.focused = true;
@@ -124,7 +133,7 @@ export class Panel implements Component {
 	}
 
 	render(width: number) {
-		const { history, keys } = this.options;
+		const { keys } = this.options;
 		const w = Math.max(1, width - 2);
 		const key = (action: Parameters<KeybindingsManager["getKeys"]>[0]) =>
 			keys.getKeys(action)[0]?.toUpperCase() ?? "-";
@@ -137,49 +146,38 @@ export class Panel implements Component {
 			];
 		const all = this.options.rows();
 		const rows = this.filtered();
-		const owner = all.find((r) => r.writer);
+		const foreground = this.options.foreground?.() ?? all.find((r) => r.active)?.title ?? "";
 		const lines = [
+			line(theme.fg("accent", theme.bold(`Kasane · ${all.length} sessions · ${summary(all.map((r) => r.status))}`))),
 			line(
-				theme.fg(
-					"accent",
-					theme.bold(
-						history
-							? "Kasane · project history"
-							: `Kasane · ${all.length} sessions · ${summary(all.map((r) => r.status))}`,
-					),
-				),
-			),
-			line(
-				history
-					? `${rows.length} total · rename or delete with /resume`
-					: `writer  ${clean(owner?.title ?? "none")}${this.filter ? `   search  ${this.filter}` : ""}`,
+				`${foreground ? `Foreground: ${clean(foreground)}` : ""}${this.filter ? `   search  ${this.filter}` : ""}`,
 			),
 		];
 		const count = Math.max(1, Math.floor(this.options.height() * 0.9) - 6);
 		const cursor = rows.findIndex((r) => r.id === this.selection);
 		const offset = Math.max(0, Math.min(rows.length - count, cursor - Math.floor(count / 2)));
-		const details = w >= 62 ? 20 : 0;
-		const model = w >= 40 ? 15 : 0;
-		const name = Math.max(2, w - model - details - 15);
+		const details = w >= 78 ? 20 : 0;
+		const model = w >= 44 ? 15 : 0;
+		const statusWidth = w >= 62 ? 22 : 12;
+		const name = Math.max(2, w - 4 - statusWidth - model - details);
 		for (const row of rows.slice(offset, offset + count)) {
-			const marker = `${row.active ? "*" : " "}${row.writer ? "W" : row.status.unread ? "+" : " "}`;
-			let text = `${marker} ${column(row.title, name)} ${column(label(row.status), 10)}`;
+			const marker = `${row.active ? "*" : " "}${row.readOnly ? "R" : row.status.unread ? "+" : " "}`;
+			let text = `${marker} ${column(row.title, name)} ${column(label(row.status), statusWidth)}`;
 			if (model) text += ` ${column(row.model, model - 1)}`;
 			if (details) text += ` ${column(row.status.activity, details - 1)}`;
 			lines.push(line(row.id === this.selection ? theme.inverse(text) : text));
 		}
-		if (!rows.length) lines.push(line("No matching sessions"));
+		if (!rows.length) lines.push(line("No sessions in the list · press A to add"));
 		lines.push(line(theme.fg("dim", "─".repeat(w))));
 		if (this.entry) lines.push(...this.entry.input.render(w).map(line));
 		else {
 			lines.push(line(`↑↓ select · Enter open · ${key("app.kasane.search")} search · Esc back`));
-			if (!history)
-				lines.push(
-					...wrapTextWithAnsi(
-						`${key("app.kasane.create")} new  ${key("app.kasane.rename")} rename  ${key("app.kasane.history")} history  ${key("app.kasane.document")} reference file  ${key("app.kasane.writer")} writer  ${key("app.kasane.abort")} abort  ${key("app.kasane.close")} close`,
-						w,
-					).map(line),
-				);
+			lines.push(
+				...wrapTextWithAnsi(
+					`${key("app.kasane.add")} add  ${key("app.kasane.rename")} rename  ${key("app.kasane.readOnly")} read-only  ${key("app.kasane.abort")} interrupt  ${key("app.kasane.remove")}/Delete remove`,
+					w,
+				).map(line),
+			);
 		}
 		return lines;
 	}

@@ -46,7 +46,7 @@ export class Project {
 		});
 	}
 
-	open(info: SessionInfo) {
+	open(info: Pick<SessionInfo, "path" | "id" | "cwd">) {
 		if (!this.persist || !existsSync(info.path) || canonical(info.cwd) !== this.root)
 			throw new Error("Cannot read this project's history");
 		// Validate again after listing. SessionManager.open otherwise creates a new

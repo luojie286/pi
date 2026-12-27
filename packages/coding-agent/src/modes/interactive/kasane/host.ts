@@ -1,5 +1,3 @@
-import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
 import {
 	isKeyRelease,
 	type KeyId,
@@ -11,14 +9,16 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AgentSessionRuntime, CreateAgentSessionRuntimeFactory } from "../../../core/agent-session-runtime.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
-import type { SessionInfo } from "../../../core/session-manager.ts";
+import type { SessionInfo, SessionManager } from "../../../core/session-manager.ts";
 import type { InteractiveModeOptions } from "../interactive-mode.ts";
+import { type LockBackend, LockTable, MemoryLockBackend } from "./locks.ts";
+import { checkSessionAvailability, type ManifestEntry, ManifestStore } from "./manifest.ts";
 import { type Action, clean, Panel, type Row } from "./panel.ts";
 import { createChild, Tab } from "./pi-adapter.ts";
 import { canonical, type Identity, Project, Registry } from "./registry.ts";
-import { initialStatus, label, reduceStatus, summary, type Update } from "./status.ts";
+import { initialStatus, reduceStatus, type Status, summary, type Update } from "./status.ts";
 import { TerminalGate } from "./terminal-gate.ts";
-import { WritePolicy } from "./write-policy.ts";
+import { readOnly as readOnlyFilter } from "./write-policy.ts";
 
 export function shouldUseKasane(mode: string, tuiMode?: string) {
 	return (
@@ -39,8 +39,8 @@ export function availableKeys(keys: KeybindingsManager, extensions: KeyId[]) {
 	return keys.getKeys("app.kasane.toggle").filter((key) => !occupied.has(key));
 }
 
-// The same timeout covers tool cancellation, extension teardown and credential
-// flushes. A timeout never implies the process stopped or the writer is free.
+// Covers tool cancellation, extension teardown and credential flushes. A timeout
+// never implies the process stopped.
 async function bounded(operation: Promise<void>) {
 	let timer: NodeJS.Timeout | undefined;
 	try {
@@ -48,7 +48,7 @@ async function bounded(operation: Promise<void>) {
 			operation,
 			new Promise<never>((_, reject) => {
 				timer = setTimeout(
-					() => reject(new Error("The turn has not exited; write access is kept. Try closing again")),
+					() => reject(new Error("The operation did not finish in time. Try closing again")),
 					10000,
 				);
 			}),
@@ -58,9 +58,18 @@ async function bounded(operation: Promise<void>) {
 	}
 }
 
+/**
+ * Single-process task session manager. Persisted manifest entries own titles and
+ * order; runtimes are created on demand and keep running in the background once
+ * started. At most one unmanaged (temporary) session lives at a time, in the foreground.
+ */
 export class KasaneHost {
 	private readonly registry = new Registry<Tab>();
-	private readonly policy = new WritePolicy();
+	private readonly manifest: ManifestStore;
+	private readonly lockBackend: LockBackend = new MemoryLockBackend();
+	private readonly readOnly = new Set<string>();
+	private readonly openingFiles = new Set<string>();
+	private readonly pending = new Map<string, Promise<void>>();
 	private readonly gate: TerminalGate;
 	private readonly first: AgentSessionRuntime;
 	private readonly factory: CreateAgentSessionRuntimeFactory;
@@ -68,7 +77,6 @@ export class KasaneHost {
 	private readonly project: Project;
 	private readonly agentDir: string;
 	private readonly done = Promise.withResolvers<void>();
-	private readonly pending = new Map<Identity, Promise<void>>();
 	private readonly device: Terminal;
 	private overlay?: { panel: Panel; handle: OverlayHandle };
 	private quitting = false;
@@ -86,6 +94,7 @@ export class KasaneHost {
 		this.factory = factory;
 		this.project = new Project(first.session.sessionManager);
 		this.agentDir = first.services.agentDir;
+		this.manifest = new ManifestStore(this.project.cwd, { agentDir: this.agentDir });
 		this.keys = KeybindingsManager.create(this.agentDir);
 		this.device = device;
 		this.gate = new TerminalGate(device, (data) => this.route(data));
@@ -93,8 +102,25 @@ export class KasaneHost {
 
 	async run(options: InteractiveModeOptions) {
 		try {
+			// Startup recovery: load manifest before attaching the command-line session
+			// so a startup session that is already listed maps to its manifest entry.
+			let manifestError: unknown;
+			try {
+				await this.manifest.load();
+			} catch (error) {
+				manifestError = error;
+			}
 			this.gate.start();
-			this.attach(this.first, this.registry.identify(this.first.session.sessionManager), options, false);
+			const firstFile = this.first.session.sessionManager.getSessionFile();
+			const entry = firstFile ? this.entryForFile(canonical(firstFile)) : undefined;
+			this.attach(
+				this.first,
+				this.registry.identify(this.first.session.sessionManager),
+				options,
+				false,
+				entry?.title,
+			);
+			if (manifestError) this.warn(manifestError);
 			await this.done.promise;
 		} finally {
 			clearTimeout(this.refreshTimer);
@@ -126,8 +152,12 @@ export class KasaneHost {
 	private warn(error: unknown) {
 		const message = error instanceof Error ? error.message : String(error);
 		const active = this.registry.active;
-		if (active) active.mode.showWarning(clean(message));
-		else this.done.reject(new Error(`${message}. Restart Pi and restore history with /resume`));
+		if (active) {
+			this.dismiss();
+			active.mode.showWarning(clean(message));
+		} else if (!this.quitting) {
+			this.done.reject(new Error(`${message}. Restart Pi and restore history with /resume`));
+		}
 	}
 
 	private route(data: string) {
@@ -146,7 +176,7 @@ export class KasaneHost {
 		}
 		if (this.overlay) {
 			this.overlay.panel.handleInput(data);
-			tab.mode.refreshView();
+			this.registry.active?.mode.refreshView();
 			return true;
 		}
 		return tab.status.phase === "closing";
@@ -157,21 +187,19 @@ export class KasaneHost {
 		identity: Identity,
 		options: InteractiveModeOptions,
 		child: boolean,
-		draft?: string,
+		managerTitle?: string,
 	) {
 		const terminal = this.gate.createView();
 		const tab: Tab = new Tab(identity, runtime, terminal, options, {
 			child,
-			// Render from this view's identity. The registry changes only after
-			// the first frame succeeds, so its active ID still points to the old tab.
 			footer: { invalidate() {}, render: (width) => [truncateToWidth(this.footer(tab), width)] },
 			update: (event) => this.update(tab, event),
 			command: (text) => this.command(tab, text),
-			resume: (info) => this.dispatch(() => this.open("", info)),
+			resume: (info) => this.dispatch(() => this.openFromResume(info)),
 			deleteBlockReason: (path) => {
 				const file = canonical(path);
-				if (this.tabForFile(file) || this.isOpening(file)) {
-					return "This session is still open. Close it with D in the session panel, then delete it with /resume";
+				if (this.tabForFile(file) || this.openingFiles.has(file)) {
+					return "This session is open in Kasane. Switch away or remove it from the manager first";
 				}
 				return undefined;
 			},
@@ -180,7 +208,7 @@ export class KasaneHost {
 				const target = this.tabForFile(file);
 				if (target && target.status.phase !== "closing") {
 					target.session.setSessionName(name);
-				} else if (target || this.isOpening(file)) {
+				} else if (target || this.openingFiles.has(file)) {
 					this.warn("The session is opening or closing, try again shortly");
 				} else {
 					return false;
@@ -195,9 +223,9 @@ export class KasaneHost {
 						"The session shortcut conflicts or is disabled. Use /kasane or rebind app.kasane.toggle",
 					);
 			},
-			close: (all) => {
-				if (all) void this.quit();
-				else this.dispatch(() => this.requestClose(tab));
+			close: (fromSignal) => {
+				if (fromSignal) void this.quit();
+				else this.dispatch(() => this.requestQuit());
 			},
 			edit: async (run) => {
 				const released = Promise.withResolvers<void>();
@@ -215,12 +243,13 @@ export class KasaneHost {
 			},
 			restore: () => this.gate.stop(),
 		});
+		tab.managerTitle = managerTitle;
+		tab.session.setToolLocks(new LockTable({ cwd: this.project.cwd, backend: this.lockBackend }));
+		if (identity.file && this.readOnly.has(identity.file)) tab.session.setToolFilter(readOnlyFilter);
 		tab.toggleKeys = availableKeys(this.keys, []);
 		this.registry.tabs.set(tab.id, tab);
 		try {
-			this.policy.join(tab, !child);
 			this.activate(tab);
-			if (draft) tab.mode.previewDocument(draft);
 		} catch (error) {
 			this.failed(tab, error);
 		}
@@ -240,7 +269,7 @@ export class KasaneHost {
 
 	private footer(current: Tab) {
 		const toggle = current.toggleKeys[0]?.toUpperCase() ?? "/kasane";
-		return `${clean(current.title)} · ${summary([...this.registry.tabs.values()].map((t) => t.status))} · ${toggle} sessions`;
+		return `${clean(current.title)} · ${summary(this.rows().map((r) => r.status))} · ${toggle} manager`;
 	}
 
 	private activate(tab: Tab) {
@@ -271,16 +300,35 @@ export class KasaneHost {
 		);
 		this.registry.activate(tab);
 		tab.status = { ...tab.status, unread: false };
+		if (old && old !== tab && !(old.file && this.entryForFile(old.file))) {
+			// Temporary sessions live only while in the foreground; switching away replaces them.
+			this.destroyTab(old);
+		}
 		tab.mode.refreshView();
+	}
+
+	private destroyTab(tab: Tab) {
+		if (!this.registry.current(tab) || tab.status.phase === "closing") return;
+		tab.status = { ...tab.status, phase: "closing" };
+		void bounded(tab.dispose()).then(
+			() =>
+				this.dispatch(() => {
+					this.registry.remove(tab);
+					this.registry.active?.mode.refreshView();
+				}),
+			(error) => this.warn(error),
+		);
 	}
 
 	private failed(tab: Tab, error: unknown) {
 		if (!this.registry.current(tab)) return;
 		const fallback = this.registry.previous(tab, (t) => t.status.phase !== "closing");
 		if (this.registry.active === tab && fallback) this.activate(fallback);
-		if (fallback) {
+		tab.status = { ...tab.status, phase: "closing" };
+		this.registry.remove(tab);
+		if (fallback || this.registry.active) {
+			void bounded(tab.dispose()).catch((e) => this.warn(e));
 			this.warn(error);
-			this.close(tab);
 		} else {
 			void tab
 				.dispose()
@@ -289,78 +337,90 @@ export class KasaneHost {
 		}
 	}
 
-	private tabForFile(file: string) {
-		return [...this.registry.tabs.values()].find((tab) => tab.file === file);
+	private entryForFile(file: string) {
+		return this.manifest.entries.find((entry) => canonical(entry.sessionFile) === file);
 	}
 
-	private isOpening(file: string) {
-		return [...this.pending.keys()].some((entry) => entry.file === file);
+	private tabForFile(file?: string) {
+		if (!file) return undefined;
+		return [...this.registry.tabs.values()].find((tab) => tab.file === file && tab.status.phase !== "closing");
 	}
 
 	private command(tab: Tab, text: string) {
 		const [action] = text.split(/\s+/, 1);
-		if (action === "/kasane" || action === "/new" || action === "/resume") {
+		if (action === "/kasane") {
 			this.dispatch(() => {
 				if (tab !== this.registry.active) return;
-				if (text === "/kasane") this.panel();
-				else if (text === "/kasane quit") this.confirmQuit();
-				else if (action === "/resume") tab.mode.showSessionSelector();
-				else if (action === "/new" || /^\/kasane\s+new(?:\s|$)/.test(text))
-					this.open(text.replace(/^\/(?:kasane\s+)?new\s*/, ""));
-				else this.warn("Usage: /kasane · /kasane new <name> · /kasane quit");
+				if (text.trim() === "/kasane") {
+					if (this.overlay) this.dismiss();
+					else this.panel();
+				} else {
+					this.warn("Usage: /kasane · /new for a temporary session · /resume to open history · /quit to quit");
+				}
+			});
+			return true;
+		}
+		if (action === "/new" || action === "/resume") {
+			this.dispatch(() => {
+				if (tab !== this.registry.active) return;
+				if (action === "/resume") tab.mode.showSessionSelector();
+				else this.newTemporarySession();
 			});
 			return true;
 		}
 		if (["/fork", "/clone", "/import"].includes(action)) {
-			this.warn("Kasane does not replace sessions. Use /kasane new or /resume");
-			return true;
-		}
-		if (
-			this.policy.owner !== tab &&
-			(text.startsWith("!") || ["/export", "/share", "/debug", "/bug"].includes(action))
-		) {
-			this.warn("Read-only sessions cannot do this. Request write access in the session panel");
+			this.warn("Kasane does not replace sessions with fork, clone or import. Use /resume or the manager panel");
 			return true;
 		}
 		return false;
 	}
 
-	private open(name = "", history?: SessionInfo, draft?: string) {
-		if (history) {
-			const existing = this.registry.tabs.get(history.id);
-			if (existing) return this.activate(existing);
-			if ([...this.pending.keys()].some((entry) => entry.id === history.id)) return;
-		}
-		const manager = history ? this.project.open(history) : this.project.create();
-		const id = this.registry.identify(manager);
-		const existing = this.registry.find(id);
-		if (existing) return this.activate(existing);
-		if ([...this.pending.keys()].some((p) => p.id === id.id || (p.file && p.file === id.file))) return;
-		const opening = createChild(this.factory, this.agentDir, manager, history ? "resume" : "new")
+	private newTemporarySession() {
+		const manager = this.project.create();
+		const file = manager.getSessionFile();
+		const key = file ? canonical(file) : manager.getSessionId();
+		this.startRuntime(manager, "new", undefined, key);
+	}
+
+	private startRuntime(
+		manager: SessionManager,
+		reason: "new" | "resume",
+		managerTitle: string | undefined,
+		key: string,
+	) {
+		if (this.pending.has(key)) return;
+		const identity = this.registry.identify(manager);
+		this.openingFiles.add(key);
+		this.registry.active?.mode.refreshView();
+		const opening = createChild(this.factory, this.agentDir, manager, reason)
 			.then(
 				async (runtime) => {
 					await this.editorReleased;
 					if (this.quitting) {
-						return runtime.dispose();
+						await runtime.dispose();
+						return;
 					}
 					this.dispatch(() => {
-						const duplicate = this.registry.find(id);
+						if (this.quitting) {
+							void runtime.dispose().catch(() => {});
+							return;
+						}
+						const duplicate = this.registry.find(identity);
 						if (duplicate) {
 							void runtime.dispose().catch((e) => this.warn(e));
 							this.activate(duplicate);
 							return;
 						}
 						try {
-							if (name) runtime.session.setSessionName(clean(name));
 							this.attach(
 								runtime,
-								id,
+								identity,
 								{
 									startupDiagnostics: [...runtime.diagnostics],
 									modelFallbackMessage: runtime.modelFallbackMessage,
 								},
 								true,
-								draft,
+								managerTitle,
 							);
 						} catch (error) {
 							void runtime.dispose().catch((e) => this.warn(e));
@@ -372,19 +432,102 @@ export class KasaneHost {
 					if (!this.quitting) this.warn(error);
 				},
 			)
-			.finally(() => this.pending.delete(id));
-		this.pending.set(id, opening);
+			.finally(() => {
+				this.pending.delete(key);
+				this.openingFiles.delete(key);
+				this.registry.active?.mode.refreshView();
+			});
+		this.pending.set(key, opening);
+	}
+
+	private openManifestEntry(entry: ManifestEntry) {
+		const file = canonical(entry.sessionFile);
+		const live = this.tabForFile(file);
+		if (live) {
+			this.activate(live);
+			return;
+		}
+		if (this.openingFiles.has(file)) return;
+		const availability = checkSessionAvailability(entry.sessionFile, entry.sessionId);
+		if (!availability.available) {
+			void this.manifest.load().catch(() => {});
+			this.warn(availability.available ? "Session is unavailable" : availability.unavailableReason);
+			return;
+		}
+		let manager: SessionManager;
+		try {
+			manager = this.project.open({
+				path: entry.sessionFile,
+				id: entry.sessionId,
+				cwd: entry.cwd ?? this.project.cwd,
+			});
+		} catch (error) {
+			this.warn(error);
+			return;
+		}
+		this.startRuntime(manager, "resume", entry.title, file);
+	}
+
+	private openFromResume(info: SessionInfo) {
+		const file = canonical(info.path);
+		const entry = this.entryForFile(file);
+		if (entry) {
+			this.openManifestEntry(entry);
+			return;
+		}
+		const live = this.tabForFile(file);
+		if (live) {
+			this.activate(live);
+			return;
+		}
+		let manager: SessionManager;
+		try {
+			manager = this.project.open(info);
+		} catch (error) {
+			this.warn(error);
+			return;
+		}
+		this.startRuntime(manager, "resume", undefined, file);
+	}
+
+	/** Whether the manager panel overlay is currently open. */
+	get panelOpen(): boolean {
+		return this.overlay !== undefined;
+	}
+
+	/** Foreground session id (may be a temporary session not shown in rows()). */
+	get foregroundSessionId(): string | undefined {
+		return this.registry.active?.session.sessionId;
+	}
+
+	/** Status of the foreground runtime. */
+	get foregroundStatus(): Status | undefined {
+		return this.registry.active?.status;
 	}
 
 	rows(): Row[] {
-		return [...this.registry.tabs.values()].map((tab) => ({
-			id: tab.id,
-			title: tab.title,
-			model: tab.session.model?.id ?? "—",
-			writer: tab === this.policy.owner,
-			active: tab === this.registry.active,
-			status: tab.status,
-		}));
+		return this.manifest.entries.map((entry) => {
+			const file = canonical(entry.sessionFile);
+			const tab = this.tabForFile(file);
+			const status: Status = tab
+				? tab.status
+				: this.openingFiles.has(file)
+					? { ...initialStatus(), phase: "opening" }
+					: {
+							...initialStatus(),
+							phase: "not_started",
+							unavailable: !entry.available,
+							activity: entry.available ? "not started" : (entry.unavailableReason ?? "unavailable"),
+						};
+			return {
+				id: file,
+				title: entry.title,
+				model: tab?.session.model?.id ?? "—",
+				readOnly: this.readOnly.has(file),
+				active: !!tab && tab === this.registry.active,
+				status,
+			};
+		});
 	}
 
 	private dismiss() {
@@ -392,90 +535,149 @@ export class KasaneHost {
 		this.overlay = undefined;
 	}
 
-	private panel(history?: SessionInfo[]) {
+	private panel() {
 		this.dismiss();
 		const active = this.registry.active;
 		if (!active) throw new Error("No active session");
+		// Refresh availability flags (files can be deleted via /resume or externally).
+		void this.manifest.load().then(
+			() => {
+				if (this.overlay && this.registry.active === active) active.mode.refreshView();
+			},
+			() => {},
+		);
 		const panel = new Panel({
 			keys: this.keys,
 			height: () => this.device.rows,
-			history: !!history,
-			rows: () =>
-				history
-					? history.map((info) => ({
-							id: info.id,
-							title: info.name || info.firstMessage || info.id.slice(-8),
-							model: "",
-							status: { ...initialStatus(), phase: "ready", activity: info.modified.toLocaleString() },
-							active: active.id === info.id,
-							writer: false,
-						}))
-					: this.rows(),
+			rows: () => this.rows(),
+			foreground: () => {
+				const current = this.registry.active;
+				if (!current) return "";
+				return current.managerTitle ?? `${current.title} (temporary)`;
+			},
 			dispatch: (action) => {
-				this.dismiss();
-				this.dispatch(() => this.act(action, history));
+				this.dispatch(() => this.act(action));
 			},
 		});
 		this.overlay = { panel, handle: active.mode.showPanel(panel) };
 		return panel;
 	}
 
-	private history() {
-		const owner = this.registry.active;
-		void this.project.history().then(
-			(entries) =>
+	private act(action: Action) {
+		switch (action.kind) {
+			case "dismiss":
+				this.dismiss();
+				return;
+			case "add":
+				this.dismiss();
+				this.startAddFlow();
+				return;
+			case "activate": {
+				const entry = this.entryForFile(action.id);
+				if (!entry) return;
+				this.dismiss();
+				this.openManifestEntry(entry);
+				return;
+			}
+			case "rename": {
+				const entry = this.entryForFile(action.id);
+				if (!entry) return;
+				const live = this.tabForFile(canonical(entry.sessionFile));
+				void this.manifest.rename(entry.sessionFile, action.value).then(
+					(updated) =>
+						this.dispatch(() => {
+							if (live && this.registry.current(live)) live.managerTitle = updated.title;
+							this.registry.active?.mode.refreshView();
+						}),
+					(error) => this.warn(error),
+				);
+				return;
+			}
+			case "readOnly": {
+				const entry = this.entryForFile(action.id);
+				if (!entry) return;
+				const file = canonical(entry.sessionFile);
+				const enable = !this.readOnly.has(file);
+				if (enable) this.readOnly.add(file);
+				else this.readOnly.delete(file);
+				const live = this.tabForFile(file);
+				if (live) live.session.setToolFilter(enable ? readOnlyFilter : undefined);
+				this.registry.active?.mode.refreshView();
+				return;
+			}
+			case "abort": {
+				const live = this.tabForFile(action.id);
+				if (live) void live.interrupt().catch((error) => this.warn(error));
+				this.registry.active?.mode.refreshView();
+				return;
+			}
+			case "remove": {
+				const entry = this.entryForFile(action.id);
+				if (entry) this.removeEntry(entry);
+				return;
+			}
+		}
+	}
+
+	private removeEntry(entry: ManifestEntry) {
+		const file = canonical(entry.sessionFile);
+		const live = this.tabForFile(file);
+		const isCurrent = !!live && live === this.registry.active;
+		if (live) {
+			if (isCurrent) {
+				void live.interrupt().catch((error) => this.warn(error));
+				live.managerTitle = undefined;
+			} else {
+				live.status = { ...live.status, phase: "closing" };
+				void bounded(live.dispose()).then(
+					() => this.dispatch(() => this.registry.remove(live)),
+					(error) => this.warn(error),
+				);
+			}
+		}
+		this.readOnly.delete(file);
+		void this.manifest.remove(entry.sessionFile).then(
+			() =>
 				this.dispatch(() => {
-					if (this.registry.active === owner && !this.overlay) this.panel(entries);
+					if (isCurrent) this.dismiss();
+					this.registry.active?.mode.refreshView();
 				}),
 			(error) => this.warn(error),
 		);
 	}
 
-	private act(action: Action, history?: SessionInfo[]) {
-		switch (action.kind) {
-			case "dismiss":
-				return;
-			case "create":
-				return this.open(action.value);
-			case "history":
-				return this.history();
-			case "document": {
-				const root = realpathSync.native(this.project.cwd);
-				const path = realpathSync.native(resolve(root, action.value.replace(/^@/, "")));
-				const ref = relative(root, path);
-				if (isAbsolute(ref) || ref.startsWith(`..${sep}`) || !statSync(path).isFile())
-					throw new Error("Choose a file inside the project");
-				return this.open(
-					"",
-					undefined,
-					`Read @${/\s/.test(ref) ? `"${ref}"` : ref} and verify the project against this document.`,
-				);
-			}
-		}
-		if (history) {
-			const info = history.find((h) => h.id === action.id);
-			if (info) this.open("", info);
+	private startAddFlow() {
+		const active = this.registry.active;
+		if (!active) return;
+		if (!active.session.sessionManager.isPersisted()) {
+			this.warn("Cannot add sessions in --no-session mode");
 			return;
 		}
-		const tab = this.registry.tabs.get(action.id);
-		if (!tab) return;
-		switch (action.kind) {
-			case "activate":
-				return this.activate(tab);
-			case "rename":
-				tab.session.setSessionName(action.value);
-				return;
-			case "writer":
-				this.policy.transfer(tab);
-				this.registry.active?.mode.refreshView();
-				return;
-			case "close":
-				return this.requestClose(tab);
-			case "abort":
-				return this.confirm(`Abort this turn and clear the queue? ${tab.impact()}`, () => {
-					if (this.registry.current(tab)) void bounded(tab.abort()).catch((e) => this.warn(e));
+		active.mode.pickSession({
+			title: "Add Session to Kasane",
+			filter: (info) => info.messageCount > 0 && !this.manifest.has(info.path),
+			onSelect: (info) => {
+				this.dispatch(() => {
+					if (this.quitting) return;
+					const suggestion = clean(info.name || info.firstMessage).slice(0, 60) || info.id.slice(-8);
+					const panel = this.panel();
+					panel.promptTitle(suggestion, (value) => {
+						this.dispatch(() => {
+							const title = value || suggestion;
+							this.dismiss();
+							void this.manifest.add({ sessionFile: info.path, sessionId: info.id, title, cwd: info.cwd }).then(
+								() =>
+									this.dispatch(() => {
+										if (this.quitting) return;
+										this.panel();
+									}),
+								(error) => this.warn(error),
+							);
+						});
+					});
 				});
-		}
+			},
+		});
 	}
 
 	private confirm(message: string, accept: () => void) {
@@ -485,40 +687,17 @@ export class KasaneHost {
 		});
 	}
 
-	private requestClose(tab: Tab) {
-		if (!this.registry.current(tab)) return;
-		const last = this.registry.tabs.size === 1;
-		if (last || tab.busy() || tab.mode.hasDraft) {
-			this.confirm(
-				`${last ? "Close the last session and quit Pi" : "Abort and close the session"}? ${tab.impact()}`,
-				() => this.close(tab),
-			);
-		} else this.close(tab);
-	}
-
-	private close(tab: Tab) {
-		if (!this.registry.current(tab)) return;
-		const fallback = this.registry.previous(tab, (t) => t.status.phase !== "closing");
-		if (!fallback && tab === this.registry.active) return void this.quit();
-		if (tab === this.registry.active && fallback) this.activate(fallback);
-		tab.status = { ...tab.status, phase: "closing" };
-		void bounded(tab.dispose()).then(
-			() =>
-				this.dispatch(() => {
-					this.policy.leave(tab);
-					this.registry.remove(tab);
-					this.registry.active?.mode.refreshView();
-				}),
-			(error) => this.warn(error),
+	private requestQuit() {
+		const risky = [...this.registry.tabs.values()].filter(
+			(t) => t.status.phase !== "closing" && (t.busy() || t.mode.hasDraft),
 		);
-	}
-
-	private confirmQuit() {
-		const details = [...this.registry.tabs.values()]
-			.filter((t) => t.busy() || t.mode.hasDraft)
-			.map((t) => `${t.impact()} · ${label(t.status)}`);
+		if (!risky.length) {
+			void this.quit();
+			return;
+		}
+		const details = risky.map((t) => t.impact()).join(" / ");
 		this.confirm(
-			`Quit all ${this.registry.tabs.size} sessions? Unsent drafts are lost. ${details.join(" / ")}`,
+			`Quit Pi? Unsent drafts are lost and running turns are interrupted. ${details}`,
 			() => void this.quit(),
 		);
 	}
@@ -529,14 +708,14 @@ export class KasaneHost {
 		this.dismiss();
 		try {
 			await this.editorReleased;
-			await bounded(Promise.all(this.pending.values()).then(() => {}));
+			await bounded(Promise.allSettled([...this.pending.values()]).then(() => {}));
 			const active = this.registry.active;
 			const tabs = [...this.registry.tabs.values()].filter((t) => t !== active);
 			if (active) tabs.push(active);
 			for (const tab of tabs) {
+				tab.status = { ...tab.status, phase: "closing" };
 				await bounded(tab.dispose());
 				this.registry.remove(tab);
-				this.policy.leave(tab);
 			}
 			await this.device.drainInput();
 			this.done.resolve();

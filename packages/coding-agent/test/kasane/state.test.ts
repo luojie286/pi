@@ -39,6 +39,33 @@ it("P0-04: waits for settlement through retry, deduplicates and prioritizes abor
 	expect(label(status)).toBe("aborted");
 });
 
+it("labels not-started, starting, lock-wait and unavailable states and clears locks on settle", () => {
+	expect(label({ ...initialStatus(), phase: "not_started" })).toBe("not started");
+	expect(label(initialStatus())).toBe("starting");
+	expect(label({ ...initialStatus(), phase: "not_started", unavailable: true })).toBe("unavailable");
+
+	let status = reduceStatus({ ...initialStatus(), phase: "ready" }, { type: "agent_start" }, false, 1);
+	status = reduceStatus(
+		status,
+		{ type: "lock_wait", state: { waiting: true, kind: "file", path: "/tmp/a.ts" } },
+		false,
+		2,
+	);
+	expect(label(status)).toBe("file lock: /tmp/a.ts");
+	expect(summary([status])).toBe("1 running · 0 waiting");
+	status = reduceStatus(status, { type: "lock_wait", state: { waiting: false } }, false, 3);
+	expect(label(status)).toBe("running");
+
+	status = reduceStatus(status, { type: "lock_wait", state: { waiting: true, kind: "shell" } }, false, 4);
+	expect(label(status)).toBe("shell lock");
+	// Settlement clears any leftover lock marker even if a tool exited abruptly.
+	status = reduceStatus(status, { type: "agent_settled", aborted: false }, false, 5);
+	expect(status.lock).toBeUndefined();
+	expect(label(status)).toBe("idle");
+	// Not-started and unavailable entries do not inflate running/waiting totals.
+	expect(summary([{ ...initialStatus(), phase: "not_started" }])).toBe("0 running · 0 waiting");
+});
+
 it("P0-07/10: isolates custom history, deduplicates by identity and rejects stale generations", async () => {
 	const root = mkdtempSync(join(tmpdir(), "session project "));
 	try {
@@ -70,7 +97,7 @@ it("P0-07/10: isolates custom history, deduplicates by identity and rejects stal
 	}
 });
 
-it("retains selection during updates, clips wide text and preserves conflicting shortcuts", () => {
+it("retains selection during updates, clips wide text and emits only manager actions", () => {
 	initTheme("dark");
 	expect(availableKeys(new KeybindingsManager({ "app.clear": "f6" }), [])).toEqual([]);
 	expect(availableKeys(new KeybindingsManager(), ["f6"])).toEqual([]);
@@ -80,9 +107,9 @@ it("retains selection during updates, clips wide text and preserves conflicting 
 		// Wide characters exercise visibleWidth clipping in the panel.
 		title: `中文会话 n${i}`,
 		model: "test",
-		writer: i === 0,
+		readOnly: i === 2,
 		active: i === 0,
-		status: initialStatus(),
+		status: i === 4 ? { ...initialStatus(), phase: "not_started" as const } : initialStatus(),
 	}));
 	const actions: Action[] = [];
 	const panel = new Panel({
@@ -101,4 +128,41 @@ it("retains selection during updates, clips wide text and preserves conflicting 
 	expect(lines.join("")).toContain("waiting");
 	panel.handleInput("\r");
 	expect(actions).toEqual([{ kind: "activate", id: "3" }]);
+
+	// Removed features (N, H, F) no longer emit create/history/document actions.
+	for (const removed of ["n", "h", "f", "d"]) {
+		actions.length = 0;
+		panel.handleInput(removed);
+		expect(actions).toEqual([]);
+	}
+	// Manager keys: A add, W read-only, X interrupt, M/Delete remove.
+	actions.length = 0;
+	panel.handleInput("a");
+	panel.handleInput("w");
+	panel.handleInput("x");
+	panel.handleInput("m");
+	panel.handleInput("\x1b[3~");
+	expect(actions).toEqual([
+		{ kind: "add" },
+		{ kind: "readOnly", id: "3" },
+		{ kind: "abort", id: "3" },
+		{ kind: "remove", id: "3" },
+		{ kind: "remove", id: "3" },
+	]);
+
+	// R edits manager title in the input entry, supporting wide characters and cursor movement.
+	actions.length = 0;
+	panel.handleInput("r");
+	panel.handleInput("中");
+	expect(panel.render(40).every((line) => visibleWidth(line) <= 40)).toBe(true);
+	panel.handleInput("\r");
+	expect(actions).toEqual([{ kind: "rename", id: "3", value: "中中文会话 n3" }]);
+
+	// Esc dismisses back to current session from list, search and confirmation states.
+	actions.length = 0;
+	panel.handleInput("\x1b");
+	panel.handleInput("a");
+	actions.length = 0;
+	panel.handleInput("\x1b");
+	expect(actions).toEqual([{ kind: "dismiss" }]);
 });

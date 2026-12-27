@@ -128,6 +128,7 @@ export class ManifestStore {
 	readonly path: string;
 	private items: ManifestEntry[] = [];
 	private loaded = false;
+	private revision = 0;
 	private loading?: Promise<ManifestEntry[]>;
 	private saving: Promise<void> = Promise.resolve();
 
@@ -148,9 +149,11 @@ export class ManifestStore {
 	/** Read the manifest from disk, validating root and schema and marking unavailable entries. */
 	load(): Promise<ManifestEntry[]> {
 		if (!this.loading) {
+			const startRevision = this.revision;
 			this.loading = this.readFromDisk()
 				.then((items) => {
-					this.items = items;
+					// Local add/remove/rename during the read are newer than this snapshot.
+					if (this.revision === startRevision) this.items = items;
 					this.loaded = true;
 					return this.entries;
 				})
@@ -188,6 +191,7 @@ export class ManifestStore {
 			available: true,
 		};
 		this.items.push(entry);
+		this.revision++;
 		try {
 			await this.persist();
 		} catch (error) {
@@ -203,6 +207,7 @@ export class ManifestStore {
 		const index = this.items.findIndex((entry) => sameFile(entry.sessionFile, sessionFile));
 		if (index === -1) return false;
 		const [removed] = this.items.splice(index, 1);
+		this.revision++;
 		try {
 			await this.persist();
 		} catch (error) {
@@ -221,6 +226,7 @@ export class ManifestStore {
 		if (!entry) throw new Error("Session is not in the list");
 		const previous = entry.title;
 		entry.title = nextTitle;
+		this.revision++;
 		try {
 			await this.persist();
 		} catch (error) {
