@@ -165,6 +165,28 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
+	it("balances screen-local keyboard flags without renegotiating or popping the main screen", () => {
+		const harness = setupNegotiation();
+		try {
+			harness.send("\x1b[?7u");
+			harness.send("\x1b[?62;4;52c");
+			harness.writes.length = 0;
+			harness.terminal.setScreenKeyboardMode(false);
+			harness.terminal.setScreenKeyboardMode(true);
+			harness.terminal.setScreenKeyboardMode(true);
+			assert.equal(harness.terminal.kittyProtocolActive, true);
+			harness.terminal.setScreenKeyboardMode(false);
+			harness.cleanup();
+			assert.deepEqual(
+				harness.writes.filter((data) => data.endsWith("u")),
+				["\x1b[<u", "\x1b[>7u", "\x1b[<u"],
+			);
+			assert.equal(harness.terminal.kittyProtocolActive, false);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
 	it("falls back to modifyOtherKeys for zero Kitty flags", () => {
 		const harness = setupNegotiation();
 		try {

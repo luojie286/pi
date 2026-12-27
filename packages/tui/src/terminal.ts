@@ -18,7 +18,8 @@ const TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1b]9;4;0\x07";
 const NATIVE_SHIFT_ENTER_SEQUENCE = "\x1b[13;2u";
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS = 7;
 const KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS = 150;
-const KITTY_KEYBOARD_PROTOCOL_QUERY = `\x1b[>${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u\x1b[?u`;
+const PUSH_KITTY_KEYBOARD_PROTOCOL = `\x1b[>${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u`;
+const KITTY_KEYBOARD_PROTOCOL_QUERY = `${PUSH_KITTY_KEYBOARD_PROTOCOL}\x1b[?u`;
 const DEVICE_ATTRIBUTES_QUERY = "\x1b[c";
 
 export type KeyboardProtocolNegotiationSequence =
@@ -89,6 +90,9 @@ export interface Terminal {
 
 	// Stop the terminal and restore state
 	stop(): void;
+
+	/** Pop before leaving a screen and push after entering another while keeping stdin attached. */
+	setScreenKeyboardMode?(enabled: boolean): void;
 
 	/**
 	 * Synchronously restore terminal modes from a process `exit` handler when stop() did not run.
@@ -440,18 +444,25 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	async drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
-		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
+	// The Kitty flag stack belongs to the screen. The negotiated capabilities and
+	// input parser belong to the device and survive synchronous screen switches.
+	setScreenKeyboardMode(enabled: boolean): void {
+		if (this.keyboardProtocolPushed === enabled) return;
+		process.stdout.write(enabled ? PUSH_KITTY_KEYBOARD_PROTOCOL : "\x1b[<u");
+		this.keyboardProtocolPushed = enabled;
+	}
+
+	private resetKeyboardProtocol(): void {
 		this.clearKeyboardProtocolNegotiationBuffer();
-		if (shouldDisableKittyProtocol) {
-			// Disable Kitty keyboard protocol first so any late key releases
-			// do not generate new Kitty escape sequences.
-			process.stdout.write("\x1b[<u");
-			this.keyboardProtocolPushed = false;
-			this._kittyProtocolActive = false;
-			setKittyProtocolActive(false);
-		}
+		this.setScreenKeyboardMode(false);
+		this._kittyProtocolActive = false;
+		setKittyProtocolActive(false);
 		this.disableModifyOtherKeys();
+	}
+
+	async drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
+		// Stop generating key release events before draining late input.
+		this.resetKeyboardProtocol();
 
 		const previousHandler = this.inputHandler;
 		this.inputHandler = undefined;
@@ -492,17 +503,7 @@ export class ProcessTerminal implements Terminal {
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
 
-		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
-		this.clearKeyboardProtocolNegotiationBuffer();
-
-		// Disable Kitty keyboard protocol if not already done by drainInput()
-		if (shouldDisableKittyProtocol) {
-			process.stdout.write("\x1b[<u");
-			this.keyboardProtocolPushed = false;
-			this._kittyProtocolActive = false;
-			setKittyProtocolActive(false);
-		}
-		this.disableModifyOtherKeys();
+		this.resetKeyboardProtocol();
 
 		// Clean up StdinBuffer
 		if (this.stdinBuffer) {
@@ -536,7 +537,7 @@ export class ProcessTerminal implements Terminal {
 		let sequence = before;
 		if (this.progressInterval) sequence += TERMINAL_PROGRESS_CLEAR_SEQUENCE;
 		sequence += "\x1b[?2004l";
-		if (this.keyboardProtocolPushed || this._kittyProtocolActive) sequence += "\x1b[<u";
+		if (this.keyboardProtocolPushed) sequence += "\x1b[<u";
 		if (this._modifyOtherKeysActive) sequence += "\x1b[>4;0m";
 		sequence += after;
 		try {

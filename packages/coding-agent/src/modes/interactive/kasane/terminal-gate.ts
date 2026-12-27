@@ -1,12 +1,13 @@
 import type { ProgramStatus, Terminal } from "@earendil-works/pi-tui";
 
-// The gate owns stdin for the lifetime of the host. A TUI stop unregisters
-// only its callbacks. Its final alternate-screen cleanup still needs to write.
+// Views enter the alternate screen before start() and leave it after stop().
+// Keep one stdin listener across handoffs, but scope keyboard flags to each screen.
 export class TerminalGate {
 	private readonly device: Terminal;
 	private readonly route: (data: string) => boolean;
 	private owner?: TerminalView;
 	private running = false;
+	private deviceStarted = false;
 	private external = false;
 
 	constructor(device: Terminal, route: (data: string) => boolean) {
@@ -17,6 +18,17 @@ export class TerminalGate {
 	start() {
 		if (this.running) return;
 		this.running = true;
+		if (this.owner?.input) this.startInput();
+	}
+
+	private startInput() {
+		if (this.deviceStarted) {
+			this.device.setScreenKeyboardMode?.(true);
+			return;
+		}
+		// Negotiate on the first view's screen. Windows Terminal gives the
+		// main and alternate screens independent Kitty keyboard flags.
+		this.deviceStarted = true;
 		this.device.start(
 			(data) => {
 				if (!this.owner?.input) return;
@@ -28,7 +40,11 @@ export class TerminalGate {
 	}
 
 	createView() {
-		const view = new TerminalView(this.device, () => this.owner === view && this.running);
+		const view = new TerminalView(
+			this.device,
+			() => this.owner === view && this.running,
+			() => this.startInput(),
+		);
 		return view;
 	}
 
@@ -66,6 +82,8 @@ export class TerminalGate {
 	stop() {
 		if (!this.running) return;
 		this.running = false;
+		if (!this.deviceStarted) return;
+		this.deviceStarted = false;
 		this.device.stop();
 	}
 }
@@ -73,15 +91,17 @@ export class TerminalGate {
 export class TerminalView implements Terminal {
 	private readonly device: Terminal;
 	private readonly owns: () => boolean;
+	private readonly startInput: () => void;
 	input?: (data: string) => void;
 	resize?: () => void;
 	private title = "Pi";
 	private progress = false;
 	private status: ProgramStatus = { state: "idle" };
 
-	constructor(device: Terminal, owns: () => boolean) {
+	constructor(device: Terminal, owns: () => boolean, startInput: () => void) {
 		this.device = device;
 		this.owns = owns;
+		this.startInput = startInput;
 	}
 	get columns() {
 		return this.device.columns;
@@ -95,8 +115,10 @@ export class TerminalView implements Terminal {
 	start(input: (data: string) => void, resize: () => void) {
 		this.input = input;
 		this.resize = resize;
+		if (this.owns()) this.startInput();
 	}
 	stop() {
+		if (this.owns() && this.input) this.device.setScreenKeyboardMode?.(false);
 		this.input = undefined;
 		this.resize = undefined;
 	}
