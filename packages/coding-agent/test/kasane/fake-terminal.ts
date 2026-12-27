@@ -1,4 +1,4 @@
-import type { Terminal } from "@earendil-works/pi-tui";
+import type { ProgramStatus, Terminal } from "@earendil-works/pi-tui";
 
 export class FakeTerminal implements Terminal {
 	columns = 90;
@@ -29,7 +29,7 @@ export class FakeTerminal implements Terminal {
 	clearLine() {}
 	clearFromCursor() {}
 	clearScreen() {}
-	setTitle() {}
-	setProgress() {}
-	setProgramStatus() {}
+	setTitle(_title: string) {}
+	setProgress(_active: boolean) {}
+	setProgramStatus(_status: ProgramStatus) {}
 }

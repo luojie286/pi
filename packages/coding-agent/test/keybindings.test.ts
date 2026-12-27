@@ -55,3 +55,35 @@ describe("Windows keybinding defaults", () => {
 		expect(KEYBINDINGS["app.message.dequeue"].defaultKeys).toBe(windowsKeybindings ? "alt+q" : "alt+up");
 	});
 });
+
+describe("Kasane keybinding defaults", () => {
+	it("binds the panel actions to their documented keys", () => {
+		expect(KEYBINDINGS["app.kasane.toggle"].defaultKeys).toBe("f6");
+		expect(KEYBINDINGS["app.kasane.create"].defaultKeys).toBe("n");
+		expect(KEYBINDINGS["app.kasane.rename"].defaultKeys).toBe("r");
+		expect(KEYBINDINGS["app.kasane.abort"].defaultKeys).toBe("x");
+		expect(KEYBINDINGS["app.kasane.close"].defaultKeys).toBe("d");
+		expect(KEYBINDINGS["app.kasane.history"].defaultKeys).toBe("h");
+		expect(KEYBINDINGS["app.kasane.writer"].defaultKeys).toBe("w");
+		expect(KEYBINDINGS["app.kasane.search"].defaultKeys).toBe("/");
+		expect(KEYBINDINGS["app.kasane.accept"].defaultKeys).toBe("y");
+		expect(KEYBINDINGS["app.kasane.document"].defaultKeys).toBe("f");
+	});
+
+	it("keeps the Kasane panel keys free of other default bindings", () => {
+		const owners = new Map<string, string[]>();
+		const kasaneKeys: string[] = [];
+		for (const [action, entry] of Object.entries(KEYBINDINGS)) {
+			for (const key of [entry.defaultKeys].flat()) {
+				owners.set(key, [...(owners.get(key) ?? []), action]);
+				if (action.startsWith("app.kasane.")) kasaneKeys.push(key);
+			}
+		}
+		const collisions = kasaneKeys.flatMap((key) =>
+			(owners.get(key) ?? [])
+				.filter((action) => !action.startsWith("app.kasane."))
+				.map((action) => `${key}: ${action}`),
+		);
+		expect(collisions).toEqual([]);
+	});
+});

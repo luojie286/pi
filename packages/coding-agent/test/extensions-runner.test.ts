@@ -215,6 +215,31 @@ describe("ExtensionRunner", () => {
 			warnSpy.mockRestore();
 		});
 
+		it("leaves Kasane panel bindings out of extension shortcut conflicts", async () => {
+			const extCode = `
+				export default function(pi) {
+					pi.registerShortcut("n", {
+						description: "Uses a default Kasane panel key",
+						handler: async () => {},
+					});
+					pi.registerShortcut("f7", {
+						description: "Uses a rebound Kasane panel key",
+						handler: async () => {},
+					});
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "kasane-keys.ts"), extCode);
+
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			const keybindings = { ...defaultKeybindings, "app.kasane.toggle": "f7" as KeyId };
+			const shortcuts = runner.getShortcuts(keybindings);
+
+			expect(shortcuts.has("n")).toBe(true);
+			expect(shortcuts.has("f7")).toBe(true);
+			expect(runner.getShortcutDiagnostics()).toEqual([]);
+		});
+
 		it("warns but allows when extension uses non-reserved built-in shortcut", async () => {
 			const pasteImageKey = Array.isArray(defaultKeybindings["app.clipboard.pasteImage"])
 				? (defaultKeybindings["app.clipboard.pasteImage"][0] ?? "")
