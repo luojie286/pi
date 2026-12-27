@@ -20,6 +20,7 @@ import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
 export interface ExtensionEditorOptions extends EditorOptions {
+	edit?: <T>(run: () => Promise<T>) => Promise<T>;
 	description?: string;
 }
 
@@ -30,6 +31,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 	private tui: TUI;
 	private keybindings: KeybindingsManager;
 	private externalEditorCommand: string;
+	private readonly edit?: ExtensionEditorOptions["edit"];
 	/** Shows external editor failures; renders nothing while empty. */
 	private externalEditorStatus = new Text("", 1, 0);
 
@@ -63,7 +65,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 			(process.platform === "win32" ? "notepad" : "nano");
 		this.onSubmitCallback = onSubmit;
 		this.onCancelCallback = onCancel;
-		const { description, ...editorOptions } = options ?? {};
+		const { description, edit, ...editorOptions } = options ?? {};
+		this.edit = edit;
 
 		// Add top border
 		this.addChild(new DynamicBorder());
@@ -127,12 +130,14 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 	private async handleOpenExternalEditor(): Promise<void> {
 		const content = this.editor.getText();
-		this.tui.stop();
+		this.tui.stop({ preserveScreen: !!this.edit });
 		try {
-			const result = await editInExternalEditor({
-				command: this.externalEditorCommand,
-				content,
-			});
+			const launch = () =>
+				editInExternalEditor({
+					command: this.externalEditorCommand,
+					content,
+				});
+			const result = this.edit ? await this.edit(launch) : await launch();
 			this.externalEditorStatus.setText(result.status === "failed" ? theme.fg("warning", result.message) : "");
 			if (result.status === "complete") {
 				this.editor.setText(result.content);

@@ -1,0 +1,148 @@
+import type { ProgramStatus, Terminal } from "@earendil-works/pi-tui";
+
+// The gate owns stdin for the lifetime of the host. A TUI stop unregisters
+// only its callbacks. Its final alternate-screen cleanup still needs to write.
+export class TerminalGate {
+	private readonly device: Terminal;
+	private readonly route: (data: string) => boolean;
+	private owner?: TerminalView;
+	private running = false;
+	private external = false;
+
+	constructor(device: Terminal, route: (data: string) => boolean) {
+		this.device = device;
+		this.route = route;
+	}
+
+	start() {
+		if (this.running) return;
+		this.running = true;
+		this.device.start(
+			(data) => {
+				if (!this.owner?.input) return;
+				if (this.route(data)) return;
+				this.owner.input(data);
+			},
+			() => this.owner?.resize?.(),
+		);
+	}
+
+	createView() {
+		const view = new TerminalView(this.device, () => this.owner === view && this.running);
+		return view;
+	}
+
+	// Ownership is synchronous. Never await model work, a dialog, or startup
+	// inside this transaction. A successful mount includes a synchronous frame.
+	handoff(target: TerminalView, pause: () => void, mount: () => void, rollback: () => void) {
+		if (this.external) throw new Error("请先关闭外部编辑器");
+		const previous = this.owner;
+		try {
+			pause();
+			this.owner = target;
+			target.restoreStatus();
+			mount();
+		} catch (error) {
+			this.owner = previous;
+			previous?.restoreStatus();
+			rollback();
+			throw error;
+		}
+	}
+
+	async edit<T>(view: TerminalView, run: () => Promise<T>) {
+		if (this.owner !== view || this.external) throw new Error("当前终端不可用");
+		this.external = true;
+		this.stop();
+		try {
+			return await run();
+		} finally {
+			this.external = false;
+			this.start();
+			view.restoreStatus();
+		}
+	}
+
+	stop() {
+		if (!this.running) return;
+		this.running = false;
+		this.device.stop();
+	}
+}
+
+export class TerminalView implements Terminal {
+	private readonly device: Terminal;
+	private readonly owns: () => boolean;
+	input?: (data: string) => void;
+	resize?: () => void;
+	private title = "Pi";
+	private progress = false;
+	private status: ProgramStatus = { state: "idle" };
+
+	constructor(device: Terminal, owns: () => boolean) {
+		this.device = device;
+		this.owns = owns;
+	}
+	get columns() {
+		return this.device.columns;
+	}
+	get rows() {
+		return this.device.rows;
+	}
+	get kittyProtocolActive() {
+		return this.device.kittyProtocolActive;
+	}
+	start(input: (data: string) => void, resize: () => void) {
+		this.input = input;
+		this.resize = resize;
+	}
+	stop() {
+		this.input = undefined;
+		this.resize = undefined;
+	}
+	restoreStatus() {
+		if (!this.owns()) return;
+		this.device.setTitle(this.title);
+		this.device.setProgramStatus(this.status);
+		this.device.setProgress(this.progress);
+	}
+	write(data: string) {
+		if (this.owns()) this.device.write(data);
+	}
+	restoreOnExit(before: string, after: string) {
+		if (this.owns()) this.device.restoreOnExit?.(before, after);
+	}
+	async drainInput(maxMs?: number, idleMs?: number) {
+		if (this.owns()) await this.device.drainInput(maxMs, idleMs);
+	}
+	moveBy(lines: number) {
+		if (this.owns()) this.device.moveBy(lines);
+	}
+	hideCursor() {
+		if (this.owns()) this.device.hideCursor();
+	}
+	showCursor() {
+		if (this.owns()) this.device.showCursor();
+	}
+	clearLine() {
+		if (this.owns()) this.device.clearLine();
+	}
+	clearFromCursor() {
+		if (this.owns()) this.device.clearFromCursor();
+	}
+	clearScreen() {
+		if (this.owns()) this.device.clearScreen();
+	}
+	setTitle(title: string) {
+		this.title = title;
+		if (this.owns()) this.device.setTitle(title);
+	}
+	setProgress(active: boolean) {
+		this.progress = active;
+		if (this.owns()) this.device.setProgress(active);
+	}
+	setProgramStatus(status: ProgramStatus) {
+		this.status = status;
+		if (this.owns()) this.device.setProgramStatus(status);
+	}
+}

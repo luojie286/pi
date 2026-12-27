@@ -23,6 +23,16 @@ export function useWindowsKeybindings(
 const windowsKeybindings = useWindowsKeybindings();
 
 const APP_KEYBINDINGS = {
+	"app.kasane.toggle": { defaultKeys: "f6", description: "Open Kasane sessions" },
+	"app.kasane.create": { defaultKeys: "n", description: "Kasane panel create" },
+	"app.kasane.rename": { defaultKeys: "r", description: "Kasane panel rename" },
+	"app.kasane.abort": { defaultKeys: "x", description: "Kasane panel abort" },
+	"app.kasane.close": { defaultKeys: "d", description: "Kasane panel close" },
+	"app.kasane.history": { defaultKeys: "h", description: "Kasane panel history" },
+	"app.kasane.writer": { defaultKeys: "w", description: "Kasane panel writer" },
+	"app.kasane.search": { defaultKeys: "/", description: "Kasane panel search" },
+	"app.kasane.accept": { defaultKeys: "y", description: "Kasane panel accept" },
+	"app.kasane.document": { defaultKeys: "f", description: "Kasane panel document" },
 	"app.interrupt": { defaultKeys: "escape", description: "Cancel or abort" },
 	"app.clear": { defaultKeys: "ctrl+c", description: "Clear editor" },
 	"app.exit": { defaultKeys: "ctrl+d", description: "Exit when editor is empty" },

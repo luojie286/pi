@@ -722,6 +722,7 @@ export class AgentSession {
 		{ toolCall, args }: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
+		if (!this.toolAllowed(toolCall.name)) return { block: true, reason: "Kasane 只读会话禁止此工具" };
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
 			return undefined;
@@ -1596,6 +1597,32 @@ export class AgentSession {
 		return this._toolDefinitions.get(name)?.definition;
 	}
 
+	// A host may narrow the current loadout. Keep Pi's own selection separately
+	// so returning write access cannot enable tools excluded by CLI options.
+	private toolFilter?: (name: string, builtin: boolean) => boolean;
+	private unrestrictedTools?: string[];
+
+	// Extensions such as pi-web-access and pi-subagents read, modify and
+	// write back the selection during session_start. Let them edit the
+	// configured selection, not the temporary read-only projection. Model
+	// declarations and nested calls still pass through toolAllowed().
+	private configuredToolNames(): string[] {
+		return this.unrestrictedTools?.slice() ?? this.getActiveToolNames();
+	}
+
+	setToolFilter(filter?: (name: string, builtin: boolean) => boolean): void {
+		const selection = this.unrestrictedTools ?? this.getActiveToolNames();
+		this.toolFilter = filter;
+		this.unrestrictedTools = filter ? selection : undefined;
+		this._setActiveTools(selection);
+	}
+
+	private toolAllowed(name: string): boolean {
+		if (!this.toolFilter) return true;
+		const builtin = this._baseToolDefinitions.get(name);
+		return this.toolFilter(name, !!builtin && this._toolDefinitions.get(name)?.definition === builtin);
+	}
+
 	/**
 	 * Set active tools by name.
 	 * Only tools in the registry can be enabled. Unknown and hidden tool names are ignored.
@@ -1616,6 +1643,12 @@ export class AgentSession {
 	}
 
 	private _setActiveTools(toolNames: string[]): void {
+		if (this.toolFilter) {
+			this.unrestrictedTools = [...new Set(toolNames)].filter(
+				(name) =>
+					this._toolRegistry.has(name) && this._getToolExposure(name) !== "hidden" && this._isActivatable(name),
+			);
+		}
 		const tools = this._applyToolLoadout(toolNames);
 		for (const tool of tools) this._pendingToolNames.delete(tool.name);
 		this._rebuildSystemPrompt(tools.map((tool) => tool.name));
@@ -1652,6 +1685,7 @@ export class AgentSession {
 	 */
 	private _getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
 		return [...this._toolRegistry.values()].filter((tool) => {
+			if (!this.toolAllowed(tool.name)) return false;
 			const exposure = this._getToolExposure(tool.name);
 			return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
 		});
@@ -1670,6 +1704,7 @@ export class AgentSession {
 		const requested = new Set(toolNames);
 		const kept = this.getActiveToolNames().filter((name) => requested.has(name));
 		const tools = [...new Set([...kept, ...requested])].flatMap((name) => {
+			if (!this.toolAllowed(name)) return [];
 			const tool = this._toolRegistry.get(name);
 			return tool && this._getToolExposure(name) !== "hidden" && this._isActivatable(name) ? [tool] : [];
 		});
@@ -3587,7 +3622,7 @@ export class AgentSession {
 				setLabel: (entryId, label) => {
 					this.sessionManager.appendLabelChange(entryId, label);
 				},
-				getActiveTools: () => this.getActiveToolNames(),
+				getActiveTools: () => this.configuredToolNames(),
 				getAllTools: () => this.getAllTools(),
 				getSettings: () => this.settingsManager.getSettings(),
 				setActiveTools: (toolNames) => this.setActiveToolsByName(toolNames),
@@ -3666,7 +3701,7 @@ export class AgentSession {
 		const previousActivatedOnRegistration = new Set(
 			[...this._toolRegistry.keys()].filter((name) => this._isActivatedOnRegistration(name)),
 		);
-		const previousActiveToolNames = this.getActiveToolNames();
+		const previousActiveToolNames = this.configuredToolNames();
 		const allowedTools = this._allowedTools;
 
 		const registeredTools = this._extensionRunner.getAllRegisteredTools();
@@ -3825,7 +3860,10 @@ export class AgentSession {
 		});
 	}
 
-	async reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
+	async reload(options?: {
+		beforeSessionStart?: () => void | Promise<void>;
+		preserveApiProviders?: boolean;
+	}): Promise<void> {
 		if (this.isStreaming) {
 			throw new Error("Wait for the current response to finish before reloading.");
 		}
@@ -3847,16 +3885,19 @@ export class AgentSession {
 		const previousDefaultTools = new Set(getDefaultTools());
 		await this.settingsManager.reload();
 		this.syncQueueModesFromSettings();
-		resetApiProviders();
+		// The compatibility provider registry is process-wide. A managed reload
+		// must not unregister providers still used by another live session.
+		if (!options?.preserveApiProviders) resetApiProviders();
 		await this._resourceLoader.reload();
 		// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
 		// during the session stay disabled unless the setting newly adds them.
 		const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
 		// Tools the new extensions register later, such as MCP tools, are pending until then.
-		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
-		this._restoredToolNames = new Set(this.getActiveToolNames());
+		const selection = this.configuredToolNames();
+		for (const name of selection) this._pendingToolNames.add(name);
+		this._restoredToolNames = new Set(selection);
 		this._buildRuntime({
-			activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
+			activeToolNames: [...selection, ...addedDefaultTools],
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
 		});
@@ -4020,6 +4061,7 @@ export class AgentSession {
 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
 	): Promise<BashResult> {
 		const abortController = new AbortController();
+		if (this.toolFilter && !this.toolAllowed("bash")) throw new Error("Kasane 只读会话禁止 Shell");
 		this._bashAbortControllers.add(abortController);
 
 		// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)

@@ -68,6 +68,7 @@ import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
+import { KasaneHost, shouldUseKasane } from "./modes/interactive/kasane/host.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
@@ -790,6 +791,7 @@ export async function main(args: string[], options?: MainOptions) {
 	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
 	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
+	const managed = shouldUseKasane(appMode, parsed.tuiMode);
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -798,6 +800,7 @@ export async function main(args: string[], options?: MainOptions) {
 		projectTrustContext,
 	}) => {
 		const isInitialRuntime = sessionStartEvent === undefined;
+		const child = managed && !isInitialRuntime;
 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 		const cachedProjectTrust = projectTrustByCwd.get(cwd);
 		const hasTrustRequiringResources = hasTrustRequiringProjectResources(cwd);
@@ -878,7 +881,7 @@ export async function main(args: string[], options?: MainOptions) {
 			cliThinkingFromModel,
 			diagnostics: sessionOptionDiagnostics,
 		} = buildSessionOptions(
-			parsed,
+			child ? { ...parsed, provider: undefined, model: undefined, thinking: undefined, apiKey: undefined } : parsed,
 			scopedModels,
 			sessionManager.buildSessionContext().messages.length > 0,
 			modelRuntime,
@@ -886,7 +889,7 @@ export async function main(args: string[], options?: MainOptions) {
 		);
 		diagnostics.push(...sessionOptionDiagnostics);
 
-		if (parsed.apiKey) {
+		if (!child && parsed.apiKey) {
 			if (!sessionOptions.model) {
 				diagnostics.push({
 					type: "error",
@@ -909,7 +912,7 @@ export async function main(args: string[], options?: MainOptions) {
 			noTools: sessionOptions.noTools,
 			customTools: sessionOptions.customTools,
 		});
-		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
+		const cliThinkingOverride = !child && (parsed.thinking !== undefined || cliThinkingFromModel);
 		if (created.session.model && cliThinkingOverride) {
 			created.session.setThinkingLevel(created.session.thinkingLevel);
 		}
@@ -1009,7 +1012,7 @@ export async function main(args: string[], options?: MainOptions) {
 		printTimings();
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
-		const interactiveMode = new InteractiveMode(runtime, {
+		const options = {
 			migratedProviders,
 			startupDiagnostics,
 			modelFallbackMessage,
@@ -1020,7 +1023,18 @@ export async function main(args: string[], options?: MainOptions) {
 			verbose: parsed.verbose,
 			tuiMode: parsed.tuiMode,
 			initialThemeSetting: parsed.useTheme,
-		});
+		};
+		if (managed && !startupBenchmark) {
+			printTimings();
+			const host = new KasaneHost(runtime, createRuntime);
+			try {
+				await host.run(options);
+			} finally {
+				stopThemeWatcher();
+			}
+			return;
+		}
+		const interactiveMode = new InteractiveMode(runtime, options);
 		if (startupBenchmark) {
 			await interactiveMode.init();
 			time("interactiveMode.init");

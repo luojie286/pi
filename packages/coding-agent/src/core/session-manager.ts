@@ -1775,6 +1775,10 @@ export class SessionManager {
 		return new SessionManager(cwd, dir, undefined, true, options);
 	}
 
+	static peekHeader(path: string): SessionHeader | null {
+		return readSessionHeaderForDiscovery(path);
+	}
+
 	/**
 	 * Open a specific session file.
 	 * @param path Path to session file

@@ -70,6 +70,11 @@ export class BashExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	setAnimating(active: boolean): void {
+		if (active && this.status === "running") this.loader.start();
+		else this.loader.stop();
+	}
+
 	setOutputPad(outputPad: number): void {
 		this.outputPad = outputPad;
 		this.updateDisplay();

@@ -192,6 +192,7 @@ import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import { editInExternalEditor } from "./external-editor.ts";
+import type { ManagedView } from "./kasane/pi-adapter.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getModelSearchText } from "./model-search.ts";
 import { type BlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
@@ -436,6 +437,7 @@ function formatLoginProviderCompletionDescription(provider: LoginProviderComplet
  * Options for InteractiveMode initialization.
  */
 export interface InteractiveModeOptions {
+	managed?: ManagedView;
 	/** Providers that were migrated to auth.json (shows warning) */
 	migratedProviders?: string[];
 	/** Diagnostics collected before the interactive TUI was initialized. */
@@ -494,6 +496,8 @@ export class InteractiveMode {
 	private keybindings: KeybindingsManager;
 	private version: string;
 	private isInitialized = false;
+	private paused = false;
+	private readonly cancelDialogs = new Set<() => void>();
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
@@ -686,6 +690,7 @@ export class InteractiveMode {
 		this.footer.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 		this.footerContainer = new Container();
 		this.footerContainer.addChild(this.footer);
+		if (options.managed) this.footerContainer.addChild(options.managed.footer);
 
 		// Load hide thinking block setting
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
@@ -818,6 +823,7 @@ export class InteractiveMode {
 			...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
 		}));
 
+		if (this.options.managed) slashCommands.push({ name: "kasane", description: "管理会话 · new [名称] · quit" });
 		// Convert extension commands to SlashCommand format
 		const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
 		const extensionCommands: SlashCommand[] = this.session.extensionRunner
@@ -989,7 +995,13 @@ export class InteractiveMode {
 
 	async init(): Promise<void> {
 		if (this.isInitialized) return;
+		this.mountView();
+		await this.finishInit();
+	}
 
+	// Keep the first frame on the caller's stack. A rejected async init
+	// promise alone arrives too late to roll back a terminal handoff.
+	private mountView(): void {
 		this.registerSignalHandlers();
 
 		// Load changelogs (only show new entries, skip for resumed sessions)
@@ -1035,15 +1047,19 @@ export class InteractiveMode {
 		this.ui.setFocus(this.editor);
 
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
-		this.ui.start();
 		this.isInitialized = true;
+		this.ui.start();
+		if (this.options.managed) this.ui.renderNow(true);
 		this.programStatus.report();
 		this.ensurePngTranscoder();
+	}
 
+	private async finishInit() {
 		this.themeController.applyFromSettings();
 		// The header and startup notices bake theme colors into their text, so build them once the terminal
 		// reported its colors. This ends at the terminal's DA1 reply, or after 100 ms if it answers nothing.
 		await this.themeController.waitForTerminalColors();
+		if (this.isShuttingDown) return;
 
 		// Add header with keybindings from config (unless silenced)
 		if (this.shouldShowStartupHeader()) {
@@ -1133,12 +1149,14 @@ export class InteractiveMode {
 		this.fdPath = fdPath;
 
 		// Enable the remaining input handlers only after managed-tool setup completes.
+		if (this.isShuttingDown) return;
 		this.setupKeyHandlers();
 		this.setupEditorSubmitHandler();
 		this.ui.requestRender();
 
 		// Initialize extensions first so resources are shown before messages
 		await this.rebindCurrentSession();
+		if (this.isShuttingDown) return;
 
 		// Render initial messages AFTER showing loaded resources
 		this.renderInitialMessages();
@@ -1157,6 +1175,7 @@ export class InteractiveMode {
 
 		// Initialize available provider count for footer display
 		await this.updateAvailableProviderCount();
+		if (this.isShuttingDown) return;
 
 		// Flush the completed startup state before loading the remaining syntax grammars.
 		this.ui.renderNow();
@@ -1186,44 +1205,56 @@ export class InteractiveMode {
 	 */
 	async run(): Promise<void> {
 		await this.init();
+		await this.runInitialized();
+	}
 
-		if (!process.env.PI_OFFLINE) {
-			const controller = new AbortController();
-			const timeout = setTimeout(() => controller.abort(), 15_000);
-			void refreshModelCatalogs(this.session.modelRuntime, controller.signal)
-				.then(() => this.updateAvailableProviderCount())
-				.catch(() => {})
-				.finally(() => clearTimeout(timeout));
-		}
+	startManagedView(): Promise<void> {
+		this.mountView();
+		return this.finishInit().then(() => this.runInitialized());
+	}
 
-		// Start version check asynchronously
-		checkForNewPiVersion(this.version).then((newRelease) => {
-			if (newRelease) {
-				this.showNewVersionNotification(newRelease);
+	private async runInitialized() {
+		if (this.isShuttingDown) return;
+		this.options.managed?.update({ type: "ready" });
+		if (!this.options.managed?.child) {
+			if (!process.env.PI_OFFLINE) {
+				const controller = new AbortController();
+				const timeout = setTimeout(() => controller.abort(), 15_000);
+				void refreshModelCatalogs(this.session.modelRuntime, controller.signal)
+					.then(() => this.updateAvailableProviderCount())
+					.catch(() => {})
+					.finally(() => clearTimeout(timeout));
 			}
-		});
 
-		// Start package update check asynchronously
-		this.checkForPackageUpdates()
-			.then((updates) => {
-				if (updates.length > 0) {
-					this.showPackageUpdateNotification(updates);
-				}
-			})
-			.finally(() => {
-				// On Windows, npm can overwrite the shared console title while checking
-				// extension package versions. Restore Pi's title after the startup check.
-				if (process.platform === "win32" && this.isInitialized) {
-					this.updateTerminalTitle();
+			// Start version check asynchronously
+			checkForNewPiVersion(this.version).then((newRelease) => {
+				if (newRelease) {
+					this.showNewVersionNotification(newRelease);
 				}
 			});
 
-		// Check tmux keyboard setup asynchronously
-		this.checkTmuxKeyboardSetup().then((warning) => {
-			if (warning) {
-				this.showWarning(warning);
-			}
-		});
+			// Start package update check asynchronously
+			this.checkForPackageUpdates()
+				.then((updates) => {
+					if (updates.length > 0) {
+						this.showPackageUpdateNotification(updates);
+					}
+				})
+				.finally(() => {
+					// On Windows, npm can overwrite the shared console title while checking
+					// extension package versions. Restore Pi's title after the startup check.
+					if (process.platform === "win32" && this.isInitialized) {
+						this.updateTerminalTitle();
+					}
+				});
+
+			// Check tmux keyboard setup asynchronously
+			this.checkTmuxKeyboardSetup().then((warning) => {
+				if (warning) {
+					this.showWarning(warning);
+				}
+			});
+		}
 
 		// Show startup warnings
 		const {
@@ -1258,7 +1289,7 @@ export class InteractiveMode {
 			this.showWarning(modelFallbackMessage);
 		}
 
-		const crash = takeUnnotifiedCrash();
+		const crash = this.options.managed?.child ? undefined : takeUnnotifiedCrash();
 		if (crash) {
 			const when = new Date(crash.timestamp).toLocaleString();
 			this.showWarning(
@@ -1266,13 +1297,14 @@ export class InteractiveMode {
 			);
 		}
 
-		void this.maybeWarnAboutAnthropicSubscriptionAuth();
+		if (!this.options.managed?.child) void this.maybeWarnAboutAnthropicSubscriptionAuth();
 
 		// Process initial messages
 		if (initialMessage) {
 			try {
 				await this.session.prompt(initialMessage, { images: initialImages });
 			} catch (error: unknown) {
+				this.options.managed?.update({ type: "failed" });
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
 			}
@@ -1280,9 +1312,11 @@ export class InteractiveMode {
 
 		if (initialMessages) {
 			for (const message of initialMessages) {
+				if (this.isShuttingDown) return;
 				try {
 					await this.session.prompt(message);
 				} catch (error: unknown) {
+					this.options.managed?.update({ type: "failed" });
 					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 					this.showError(errorMessage);
 				}
@@ -1290,11 +1324,13 @@ export class InteractiveMode {
 		}
 
 		// Main interactive loop
-		while (true) {
+		while (!this.isShuttingDown) {
 			const userInput = await this.getUserInput();
+			if (this.isShuttingDown) break;
 			try {
 				await this.session.prompt(userInput);
 			} catch (error: unknown) {
+				this.options.managed?.update({ type: "failed" });
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
 			}
@@ -2097,6 +2133,7 @@ export class InteractiveMode {
 	 */
 	private async bindCurrentSessionExtensions(): Promise<void> {
 		const uiContext = this.createExtensionUIContext();
+		this.bindPromptObserver();
 		await this.session.bindExtensions({
 			uiContext,
 			mode: "tui",
@@ -2106,6 +2143,7 @@ export class InteractiveMode {
 			commandContextActions: {
 				waitForIdle: () => this.session.waitForIdle(),
 				newSession: async (options) => {
+					if (this.options.managed) return this.rejectReplacement();
 					this.clearStatusIndicator();
 					try {
 						return await this.runtimeHost.newSession(options);
@@ -2114,6 +2152,7 @@ export class InteractiveMode {
 					}
 				},
 				fork: async (entryId, options) => {
+					if (this.options.managed) return this.rejectReplacement();
 					try {
 						const result = await this.runtimeHost.fork(entryId, options);
 						if (!result.cancelled) {
@@ -2146,6 +2185,7 @@ export class InteractiveMode {
 					return { cancelled: false };
 				},
 				switchSession: async (sessionPath, options) => {
+					if (this.options.managed) return this.rejectReplacement();
 					return this.handleResumeSession(sessionPath, options);
 				},
 				reload: async () => {
@@ -2243,6 +2283,7 @@ export class InteractiveMode {
 	}
 
 	private async handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> {
+		if (this.options.managed) throw error;
 		const message = error instanceof Error ? error.message : String(error);
 		this.showError(`${prefix}: ${message}`);
 		const extensionHint = this.getCrashExtensionHint(error);
@@ -2380,6 +2421,7 @@ export class InteractiveMode {
 	 */
 	private setupExtensionShortcuts(extensionRunner: ExtensionRunner): void {
 		const shortcuts = extensionRunner.getShortcuts(this.keybindings.getEffectiveConfig());
+		this.options.managed?.shortcuts([...shortcuts.keys()]);
 		if (shortcuts.size === 0) return;
 
 		// Create a context for shortcut handlers
@@ -2452,6 +2494,7 @@ export class InteractiveMode {
 	private showStatusIndicator(indicator: StatusIndicator): void {
 		this.activeStatusIndicator?.dispose();
 		this.activeStatusIndicator = indicator;
+		if (this.paused) indicator.stop();
 		this.activeWorkingIndicatorEmbedded = false;
 		this.statusContainer.clear();
 		this.setEditorWorkingStatusIndicator(undefined);
@@ -2681,6 +2724,7 @@ export class InteractiveMode {
 			this.customFooter = undefined;
 			this.footerContainer.addChild(this.footer);
 		}
+		if (this.options.managed) this.footerContainer.addChild(this.options.managed.footer);
 
 		this.ui.requestRender();
 	}
@@ -2871,6 +2915,7 @@ export class InteractiveMode {
 
 			const finish = (option: string | undefined) => {
 				opts?.signal?.removeEventListener("abort", onAbort);
+				this.cancelDialogs.delete(onAbort);
 				selector.dispose();
 				this.removeExtensionDialog(selector);
 				resolve(option);
@@ -2886,6 +2931,7 @@ export class InteractiveMode {
 				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
 			);
 			this.pushExtensionDialog(selector, blocked);
+			this.cancelDialogs.add(onAbort);
 		});
 	}
 
@@ -2931,6 +2977,7 @@ export class InteractiveMode {
 
 			const finish = (value: string | undefined) => {
 				opts?.signal?.removeEventListener("abort", onAbort);
+				this.cancelDialogs.delete(onAbort);
 				input.dispose();
 				this.removeExtensionDialog(input);
 				resolve(value);
@@ -2946,6 +2993,7 @@ export class InteractiveMode {
 				{ tui: this.ui, timeout: opts?.timeout },
 			);
 			this.pushExtensionDialog(input, { kind: "question", message: title });
+			this.cancelDialogs.add(onAbort);
 		});
 	}
 
@@ -2955,9 +3003,12 @@ export class InteractiveMode {
 	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
 		return new Promise((resolve) => {
 			const finish = (value: string | undefined) => {
+				this.cancelDialogs.delete(cancel);
 				this.removeExtensionDialog(editor);
 				resolve(value);
 			};
+			const cancel = () => finish(undefined);
+			this.cancelDialogs.add(cancel);
 			const editor = new ExtensionEditorComponent(
 				this.ui,
 				this.keybindings,
@@ -2965,7 +3016,7 @@ export class InteractiveMode {
 				prefill,
 				(value) => finish(value),
 				() => finish(undefined),
-				undefined,
+				{ edit: this.options.managed?.edit },
 				this.settingsManager.getExternalEditorCommand(),
 			);
 			this.pushExtensionDialog(editor, { kind: "question", message: title });
@@ -3122,6 +3173,7 @@ export class InteractiveMode {
 			const close = (result: T) => {
 				if (closed) return;
 				closed = true;
+				this.cancelDialogs.delete(cancel);
 				if (isOverlay) {
 					removeOverlay();
 					resolve(result);
@@ -3132,9 +3184,26 @@ export class InteractiveMode {
 				}
 			};
 
+			// A custom dialog has no universal cancellation value. Reject it
+			// instead of manufacturing a successful answer.
+			const cancel = () => {
+				if (closed) return;
+				closed = true;
+				this.cancelDialogs.delete(cancel);
+				if (isOverlay) removeOverlay();
+				else {
+					restoreEditor();
+					disposeComponent();
+				}
+				reject(new DOMException("Dialog cancelled", "AbortError"));
+			};
+			this.cancelDialogs.add(cancel);
 			Promise.resolve(factory(this.ui, theme, this.keybindings, close))
 				.then((c) => {
-					if (closed) return;
+					if (closed) {
+						c.dispose?.();
+						return;
+					}
 					component = c;
 					if (isOverlay) {
 						// Resolve overlay options - can be static or dynamic function
@@ -3161,6 +3230,7 @@ export class InteractiveMode {
 				})
 				.catch((err) => {
 					if (closed) return;
+					this.cancelDialogs.delete(cancel);
 					if (!isOverlay) restoreEditor();
 					reject(err);
 				});
@@ -3325,6 +3395,11 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			if (this.isShuttingDown) return;
+			if (this.options.managed?.command(text)) {
+				this.editor.setText("");
+				return;
+			}
 
 			// Handle commands
 			if (text === "/settings") {
@@ -3479,7 +3554,12 @@ export class InteractiveMode {
 						return;
 					}
 					this.editor.addToHistory?.(text);
-					await this.handleBashCommand(command, isExcluded);
+					this.options.managed?.update({ type: "shell", command });
+					try {
+						await this.handleBashCommand(command, isExcluded);
+					} finally {
+						this.options.managed?.finishShell();
+					}
 					this.isBashMode = false;
 					this.updateEditorBorderColor();
 					return;
@@ -4473,6 +4553,11 @@ export class InteractiveMode {
 	private isShuttingDown = false;
 
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
+		if (this.options.managed) {
+			this.shutdownRequested = false;
+			if (!this.isShuttingDown) this.options.managed.close(!!options?.fromSignal);
+			return;
+		}
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
 		// Keep signal handlers registered until terminal cleanup has completed.
@@ -4550,6 +4635,7 @@ export class InteractiveMode {
 		} catch {}
 		try {
 			this.ui.stop();
+			this.options.managed?.restore();
 		} catch {}
 		console.error(`${APP_NAME} exiting due to uncaughtException:`);
 		console.error(error);
@@ -4592,6 +4678,10 @@ export class InteractiveMode {
 
 		const terminalErrorHandler = (error: Error) => {
 			if (isDeadTerminalError(error)) {
+				if (this.options.managed) {
+					this.options.managed.close(true);
+					return;
+				}
 				this.emergencyTerminalExit();
 			}
 			throw error;
@@ -4659,6 +4749,10 @@ export class InteractiveMode {
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
+		if (this.options.managed?.command(text)) {
+			this.editor.setText("");
+			return;
+		}
 
 		// Queue input during compaction (extension commands execute immediately)
 		if (this.session.isCompacting) {
@@ -4709,7 +4803,7 @@ export class InteractiveMode {
 	}
 
 	private cycleThinkingLevel(): void {
-		const newLevel = this.session.cycleThinkingLevel();
+		const newLevel = this.session.cycleThinkingLevel(this.options.managed ? { persist: false } : undefined);
 		if (newLevel === undefined) {
 			this.showStatus("Current model does not support thinking");
 		} else {
@@ -4721,7 +4815,7 @@ export class InteractiveMode {
 
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
 		try {
-			const result = await this.session.cycleModel(direction);
+			const result = await this.session.cycleModel(direction, this.options.managed ? { persist: false } : undefined);
 			if (result === undefined) {
 				const msg = this.session.scopedModels.length > 0 ? "Only one model in scope" : "Only one model available";
 				this.showStatus(msg);
@@ -4780,12 +4874,14 @@ export class InteractiveMode {
 	private async handleOpenExternalEditor(): Promise<void> {
 		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
-		this.ui.stop();
+		this.ui.stop({ preserveScreen: !!this.options.managed });
 		try {
-			const result = await editInExternalEditor({
-				command: editorCmd,
-				content,
-			});
+			const edit = () =>
+				editInExternalEditor({
+					command: editorCmd,
+					content,
+				});
+			const result = this.options.managed ? await this.options.managed.edit(edit) : await edit();
 			if (result.status === "complete") {
 				this.editor.setText(result.content);
 			} else {
@@ -5297,6 +5393,11 @@ export class InteractiveMode {
 						this.settingsManager.setShowTerminalProgress(enabled);
 					},
 					onTuiModeChange: (mode) => {
+						if (this.options.managed) {
+							selector?.getSettingsList().updateValue("tui-mode", this.ui.mode);
+							this.showWarning("Kasane 仅支持全屏模式");
+							return;
+						}
 						if (!this.switchTuiMode(mode)) {
 							selector?.getSettingsList().updateValue("tui-mode", this.ui.mode);
 							this.showStatus("Close active overlays before changing TUI mode");
@@ -5690,6 +5791,10 @@ export class InteractiveMode {
 	}
 
 	private showUserMessageSelector(): void {
+		if (this.options.managed) {
+			this.rejectReplacement();
+			return;
+		}
 		const userMessages = this.session.getUserMessagesForForking();
 
 		if (userMessages.length === 0) {
@@ -5898,6 +6003,10 @@ export class InteractiveMode {
 	}
 
 	private showSessionSelector(): void {
+		if (this.options.managed) {
+			this.options.managed.command("/resume");
+			return;
+		}
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(
 				(onProgress, signal) =>
@@ -6307,7 +6416,7 @@ export class InteractiveMode {
 						selectionError = `${actionLabel}, but its default model "${defaultModelId}" is not available. Use /model to select a model.`;
 					} else {
 						try {
-							await this.session.setModel(selectedModel, { persist: true });
+							await this.session.setModel(selectedModel, { persist: !this.options.managed });
 						} catch (error: unknown) {
 							selectedModel = undefined;
 							const errorMessage = error instanceof Error ? error.message : String(error);
@@ -6658,6 +6767,7 @@ export class InteractiveMode {
 		let chatRestoredBeforeSessionStart = false;
 		let reloadBoxDismissed = false;
 		const restoreChatBeforeSessionStart = () => {
+			this.bindPromptObserver();
 			if (chatRestoredBeforeSessionStart) {
 				return;
 			}
@@ -6668,7 +6778,10 @@ export class InteractiveMode {
 		};
 
 		try {
-			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
+			await this.session.reload({
+				beforeSessionStart: restoreChatBeforeSessionStart,
+				preserveApiProviders: !!this.options.managed,
+			});
 			restoreChatBeforeSessionStart();
 			this.keybindings.reload();
 			const activeHeader = this.customHeader ?? this.builtInHeader;
@@ -7115,6 +7228,10 @@ export class InteractiveMode {
 	}
 
 	private async handleClearCommand(): Promise<void> {
+		if (this.options.managed) {
+			this.options.managed.command("/new");
+			return;
+		}
 		this.clearStatusIndicator();
 		try {
 			const result = await this.runtimeHost.newSession();
@@ -7196,6 +7313,7 @@ export class InteractiveMode {
 		if (eventResult?.result) {
 			const result = eventResult.result;
 
+			this.options.managed?.shellResult(result.cancelled ? "aborted" : result.exitCode === 0 ? "ok" : "error");
 			// Create UI component for display
 			this.bashComponent = new BashExecutionComponent(command, this.ui, excludeFromContext, this.outputPad);
 			this.bashComponent.setExpanded(this.toolOutputExpanded);
@@ -7227,6 +7345,7 @@ export class InteractiveMode {
 		// Normal execution path (possibly with custom operations)
 		const isDeferred = this.session.isStreaming;
 		this.bashComponent = new BashExecutionComponent(command, this.ui, excludeFromContext, this.outputPad);
+		if (this.paused) this.bashComponent.setAnimating(false);
 		this.bashComponent.setExpanded(this.toolOutputExpanded);
 
 		if (isDeferred) {
@@ -7250,6 +7369,7 @@ export class InteractiveMode {
 				},
 				{ excludeFromContext, operations: eventResult?.operations },
 			);
+			this.options.managed?.shellResult(result.cancelled ? "aborted" : result.exitCode === 0 ? "ok" : "error");
 
 			if (this.bashComponent) {
 				this.bashComponent.setComplete(
@@ -7260,6 +7380,7 @@ export class InteractiveMode {
 				);
 			}
 		} catch (error) {
+			this.options.managed?.shellResult("error");
 			if (this.bashComponent) {
 				this.bashComponent.setComplete(undefined, false);
 			}
@@ -7278,6 +7399,74 @@ export class InteractiveMode {
 		} catch {
 			// Ignore, will be emitted as an event
 		}
+	}
+
+	private bindPromptObserver() {
+		const managed = this.options.managed;
+		if (managed) this.session.extensionRunner.onPromptState = (type) => managed.update({ type });
+	}
+
+	private rejectReplacement() {
+		this.showWarning("Kasane 不支持替换活动会话，请使用 /kasane new 或 /resume");
+		return { cancelled: true };
+	}
+
+	get pendingCount() {
+		return this.pendingUserInputs.length + this.session.pendingMessageCount + this.compactionQueuedMessages.length;
+	}
+
+	get hasDraft() {
+		return !!this.editor.getText();
+	}
+	previewDocument(reference: string) {
+		this.editor.setText(reference);
+		this.ui.requestRender();
+	}
+	get mounted() {
+		return this.isInitialized && !this.paused;
+	}
+	showPanel(panel: Component): OverlayHandle {
+		return this.ui.showOverlay(panel, { width: "94%", maxHeight: "90%" });
+	}
+	refreshView() {
+		this.ui.requestRender();
+	}
+
+	pauseView() {
+		if (!this.mounted) return;
+		this.paused = true;
+		this.activeStatusIndicator?.stop();
+		this.bashComponent?.setAnimating(false);
+		this.unregisterSignalHandlers();
+		this.ui.stop({ preserveScreen: true });
+	}
+
+	resumeView() {
+		if (!this.isInitialized || !this.paused) return;
+		this.paused = false;
+		setKeybindings(this.keybindings);
+		onThemeChange(() => {
+			this.ui.invalidate();
+			this.updateEditorBorderColor();
+			this.ui.requestRender();
+		});
+		this.registerSignalHandlers();
+		this.ui.start();
+		this.activeStatusIndicator?.start();
+		this.bashComponent?.setAnimating(true);
+		this.ui.invalidate();
+		this.ui.renderNow(true);
+	}
+
+	cancelManagedInput(closing: boolean) {
+		if (closing) {
+			this.isShuttingDown = true;
+			this.onInputCallback?.("");
+		}
+		this.pendingUserInputs = [];
+		this.clearAllQueues();
+		for (const cancel of [...this.cancelDialogs].reverse()) cancel();
+		this.updatePendingMessagesDisplay();
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {

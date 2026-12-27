@@ -123,6 +123,8 @@ const buildBuiltinKeybindings = (resolvedKeybindings: KeybindingsConfig): BuiltI
 	for (const [keybinding, keys] of Object.entries(resolvedKeybindings)) {
 		if (keys === undefined) continue;
 		const keyList = Array.isArray(keys) ? keys : [keys];
+		// Kasane shortcuts are scoped to the panel and yield to existing bindings.
+		if (keybinding.startsWith("app.kasane.")) continue;
 		const restrictOverride = (RESERVED_KEYBINDINGS_FOR_EXTENSION_CONFLICTS as readonly string[]).includes(keybinding);
 		for (const key of keyList) {
 			const normalizedKey = key.toLowerCase() as KeyId;
@@ -397,6 +399,8 @@ export class ExtensionRunner {
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
 	private uiPromptDepth = 0;
+	/** A managed UI observes blocking prompts independently of extension handlers. */
+	onPromptState?: (event: "ui_prompt_start" | "ui_prompt_end") => void;
 	private activeUIPrompt: { kind: UIPromptKind; title?: string } | undefined;
 
 	constructor(
@@ -616,6 +620,7 @@ export class ExtensionRunner {
 	}
 
 	private emitUIPromptEvent(event: Extract<RunnerEmitEvent, { type: "ui_prompt_start" | "ui_prompt_end" }>): void {
+		this.onPromptState?.(event.type);
 		queueMicrotask(() => {
 			void this.emit(event);
 		});
