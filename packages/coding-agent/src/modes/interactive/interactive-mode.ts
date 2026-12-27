@@ -6002,9 +6002,10 @@ export class InteractiveMode {
 		});
 	}
 
-	private showSessionSelector(): void {
-		if (this.options.managed) {
-			this.options.managed.command("/resume");
+	showSessionSelector(): void {
+		const managed = this.options.managed;
+		if (managed && !this.sessionManager.isPersisted()) {
+			this.showWarning("--no-session 模式下无法恢复历史会话");
 			return;
 		}
 		this.showSelector((done) => {
@@ -6020,8 +6021,15 @@ export class InteractiveMode {
 					this.sessionManager.usesDefaultSessionDir()
 						? SessionManager.listAll(onProgress, signal)
 						: SessionManager.listAll(this.sessionManager.getSessionDir(), onProgress, signal),
-				async (sessionPath) => {
+				async (sessionPath, info) => {
 					done();
+					// The native picker owns history actions. Only the host can activate
+					// a managed session without replacing the current runtime.
+					if (managed) {
+						managed.resume(info);
+						this.ui.requestRender();
+						return;
+					}
 					await this.handleResumeSession(sessionPath);
 				},
 				() => {
@@ -6033,9 +6041,11 @@ export class InteractiveMode {
 				},
 				() => this.ui.requestRender(),
 				{
+					deleteBlockReason: managed?.deleteBlockReason,
 					renameSession: async (sessionFilePath: string, nextName: string | undefined) => {
 						const next = (nextName ?? "").trim();
 						if (!next) return;
+						if (managed?.renameOpenSession(sessionFilePath, next)) return;
 						const mgr = SessionManager.open(sessionFilePath);
 						mgr.appendSessionInfo(next);
 					},

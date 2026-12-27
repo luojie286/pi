@@ -67,8 +67,9 @@ function createSymlinkedSessionPaths(): {
 	mkdirSync(sharedDir, { recursive: true });
 	const aliasASessions = join(aliasADir, "sessions");
 	const aliasBSessions = join(aliasBDir, "sessions");
-	symlinkSync(sharedDir, aliasASessions);
-	symlinkSync(sharedDir, aliasBSessions);
+	const linkType = process.platform === "win32" ? "junction" : "dir";
+	symlinkSync(sharedDir, aliasASessions, linkType);
+	symlinkSync(sharedDir, aliasBSessions, linkType);
 
 	const parentRealPath = join(sharedDir, "parent.jsonl");
 	const childRealPath = join(sharedDir, "child.jsonl");
@@ -182,6 +183,36 @@ describe("session selector path/delete interactions", () => {
 		list.handleInput("\r");
 		expect(confirmationChanges).toEqual([sessions[0]!.path, null]);
 		expect(deletedPath).toBe(sessions[0]!.path);
+	});
+
+	it("refuses deletion if another view opened the session after confirmation started", async () => {
+		const session = makeSession({ id: "opened-during-confirmation" });
+		let open = false;
+		const selector = new SessionSelectorComponent(
+			async () => [session],
+			async () => [],
+			() => {},
+			() => {},
+			() => {},
+			() => {},
+			{ keybindings, deleteBlockReason: (path) => (open && path === session.path ? "in use" : undefined) },
+		);
+		await flushPromises();
+		const list = selector.getSessionList();
+		let error: string | undefined;
+		let deleted = false;
+		list.onError = (message) => {
+			error = message;
+		};
+		list.onDeleteSession = async () => {
+			deleted = true;
+		};
+		list.handleInput(CTRL_D);
+		expect(stripAnsi(selector.render(100).join("\n"))).toContain("Delete session?");
+		open = true;
+		list.handleInput("\r");
+		expect(error).toBe("in use");
+		expect(deleted).toBe(false);
 	});
 
 	it("does not switch scope back to All when All load resolves after toggling back to Current", async () => {

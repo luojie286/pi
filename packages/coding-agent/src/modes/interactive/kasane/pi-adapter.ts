@@ -4,7 +4,7 @@ import {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionRuntime,
 } from "../../../core/agent-session-runtime.ts";
-import type { SessionManager } from "../../../core/session-manager.ts";
+import type { SessionInfo, SessionManager } from "../../../core/session-manager.ts";
 import { InteractiveMode, type InteractiveModeOptions } from "../interactive-mode.ts";
 import type { Identity } from "./registry.ts";
 import { initialStatus, type Update } from "./status.ts";
@@ -14,6 +14,9 @@ export interface ManagedView {
 	child: boolean;
 	footer: Component;
 	command(text: string): boolean;
+	resume(info: SessionInfo): void;
+	deleteBlockReason(path: string): string | undefined;
+	renameOpenSession(path: string, name: string): boolean;
 	close(all: boolean): void;
 	restore(): void;
 	shortcuts(keys: KeyId[]): void;

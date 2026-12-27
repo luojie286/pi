@@ -21,11 +21,13 @@ Use F6 or `/kasane` to open the panel, even while a response is streaming. Confl
 | Up, Down, Enter | Select and activate a session. Esc returns to the editor. |
 | / | Filter by title. Enter ends text input. |
 | R | Rename the selected session. |
-| H | Open this project's saved Pi history. Also available via `/resume`. |
+| H | Quickly reopen a saved session from this project. |
 | F | Prepare a new draft referencing a project file. Review it before sending. |
 | W | Transfer write access when both sessions are idle and their queues are empty. |
 | X | Confirm interruption of the selected turn and discard its queue. |
 | D | Close the selected session. The current session also accepts `/quit` and Ctrl+D in an empty editor. |
+
+Use `/resume` for Pi's native session selector. Press Ctrl+D on a closed history entry, then Enter to delete it or Esc to cancel. Pi can permanently delete files when `trash` is unavailable. Close an open session with F6 and D first. To keep Pi running, create a new session before closing the last one. Ctrl+R renames an entry. Enter opens a session in this project or switches to its existing tab.
 
 Use `/kasane quit` to review unfinished work and quit all sessions. Pi saves conversations in its usual history directory. Drafts, unread flags and write ownership are in memory only. Unsaved empty sessions may disappear. Kasane does not copy credentials, modify session formats or replay requests.
 

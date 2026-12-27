@@ -287,7 +287,8 @@ class SessionList implements Component, Focusable {
 	private showPath = false;
 	private confirmingDeletePath: string | null = null;
 	private currentSessionPathKey?: string;
-	public onSelect?: (sessionPath: string) => void;
+	public onSelect?: (sessionPath: string, info: SessionInfo) => void;
+	public deleteBlockReason?: (sessionPath: string) => string | undefined;
 	public onCancel?: () => void;
 	public onExit: () => void = () => {};
 	public onToggleScope?: () => void;
@@ -333,7 +334,7 @@ class SessionList implements Component, Focusable {
 			if (this.filteredSessions[this.selectedIndex]) {
 				const selected = this.filteredSessions[this.selectedIndex];
 				if (this.onSelect) {
-					this.onSelect(selected.session.path);
+					this.onSelect(selected.session.path, selected.session);
 				}
 			}
 		};
@@ -393,13 +394,20 @@ class SessionList implements Component, Focusable {
 		const selected = this.filteredSessions[this.selectedIndex];
 		if (!selected) return;
 
-		// Prevent deleting current session
-		if (this.isCurrentSessionPath(selected.session.path)) {
-			this.onError?.("Cannot delete the currently active session");
-			return;
-		}
+		if (this.canDelete(selected.session.path)) this.setConfirmingDeletePath(selected.session.path);
+	}
 
-		this.setConfirmingDeletePath(selected.session.path);
+	private canDelete(path: string): boolean {
+		const reason = this.deleteBlockReason?.(path);
+		if (reason) {
+			this.onError?.(reason);
+			return false;
+		}
+		if (this.isCurrentSessionPath(path)) {
+			this.onError?.("Cannot delete the currently active session");
+			return false;
+		}
+		return true;
 	}
 
 	private isCurrentSessionPath(path: string): boolean {
@@ -535,7 +543,8 @@ class SessionList implements Component, Focusable {
 			if (kb.matches(keyData, "tui.select.confirm")) {
 				const pathToDelete = this.confirmingDeletePath;
 				this.setConfirmingDeletePath(null);
-				void this.onDeleteSession?.(pathToDelete);
+				// The same file may have opened in a different view since Ctrl+D.
+				if (this.canDelete(pathToDelete)) void this.onDeleteSession?.(pathToDelete);
 				return;
 			}
 			if (kb.matches(keyData, "tui.select.cancel")) {
@@ -619,7 +628,7 @@ class SessionList implements Component, Focusable {
 		else if (kb.matches(keyData, "tui.select.confirm")) {
 			const selected = this.filteredSessions[this.selectedIndex];
 			if (selected && this.onSelect) {
-				this.onSelect(selected.session.path);
+				this.onSelect(selected.session.path, selected.session);
 			}
 		}
 		// Escape - cancel
@@ -751,11 +760,12 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	constructor(
 		currentSessionsLoader: SessionsLoader,
 		allSessionsLoader: SessionsLoader,
-		onSelect: (sessionPath: string) => void,
+		onSelect: (sessionPath: string, info: SessionInfo) => void,
 		onCancel: () => void,
 		onExit: () => void,
 		requestRender: () => void,
 		options?: {
+			deleteBlockReason?: (sessionPath: string) => string | undefined;
 			renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
 			showRenameHint?: boolean;
 			keybindings?: KeybindingsManager;
@@ -782,6 +792,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.keybindings,
 			currentSessionFilePath,
 		);
+		this.sessionList.deleteBlockReason = options?.deleteBlockReason;
 
 		this.buildBaseLayout(this.sessionList);
 
@@ -791,10 +802,10 @@ export class SessionSelectorComponent extends Container implements Focusable {
 
 		// Ensure header status timeouts are cleared when leaving the selector
 		const clearStatusMessage = () => this.header.setStatusMessage(null);
-		this.sessionList.onSelect = (sessionPath) => {
+		this.sessionList.onSelect = (sessionPath, info) => {
 			clearStatusMessage();
 			this.cancelLoads();
-			onSelect(sessionPath);
+			onSelect(sessionPath, info);
 		};
 		this.sessionList.onCancel = () => {
 			clearStatusMessage();

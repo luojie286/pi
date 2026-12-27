@@ -150,7 +150,7 @@ export class Panel implements Component {
 			),
 			line(
 				history
-					? `共 ${rows.length} 条`
+					? `共 ${rows.length} 条 · 改名或删除请用 /resume`
 					: `写入权  ${clean(owner?.title ?? "未分配")}${this.filter ? `   查找  ${this.filter}` : ""}`,
 			),
 		];

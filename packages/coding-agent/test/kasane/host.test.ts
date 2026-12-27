@@ -1,5 +1,5 @@
 // vitest: isolated (InteractiveMode owns global theme and keybindings)
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as measureWindow } from "node:timers/promises";
@@ -86,6 +86,64 @@ async function startHost(storage: "memory" | "disk" = "memory") {
 		throw error;
 	}
 }
+
+it("/resume opens the native picker and only deletes a closed session after confirmation", async () => {
+	const { cwd, host, device, created, send, ready, cleanup } = await startHost("disk");
+	try {
+		const saved = SessionManager.create(cwd, created[0].sessionManager.getSessionDir());
+		saved.appendSessionInfo("DeleteFixture");
+		saved.appendMessage(fauxAssistantMessage("fixture"));
+		const file = saved.getSessionFile()!;
+		const openPicker = async () => {
+			device.writes = [];
+			send(paste("/resume"), enter);
+			await vi.waitFor(() => expect(device.writes.join("")).toContain("DeleteFixture"));
+			expect(device.writes.join("")).toContain("delete");
+		};
+		const confirmDelete = async () => {
+			device.writes = [];
+			send("\x04");
+			await vi.waitFor(() => expect(device.writes.join("")).toContain("Delete session?"));
+		};
+
+		await openPicker();
+		await confirmDelete();
+		send("\x1b");
+		expect(existsSync(file)).toBe(true);
+		send(enter);
+		await ready(1);
+		expect(host.rows()).toHaveLength(2);
+
+		// A background tab still owns this file. Renaming must update its live
+		// session, and selecting it again must not start another runtime.
+		send(toggle, up, enter);
+		await ready(0);
+		await openPicker();
+		device.writes = [];
+		send("\x04");
+		await vi.waitFor(() => expect(device.writes.join("")).toContain("该会话仍在使用"));
+		expect(existsSync(file)).toBe(true);
+		send("\x12", "X", enter);
+		await vi.waitFor(() => expect(created[1].session.sessionName).toContain("X"));
+		await vi.waitFor(() => expect(device.writes.join("")).toContain("DeleteFixture"));
+		send(enter);
+		await ready(1);
+		expect(created).toHaveLength(2);
+
+		send(toggle, "d");
+		await vi.waitFor(() => expect(host.rows()).toHaveLength(1));
+		expect(existsSync(file)).toBe(true);
+		await openPicker();
+		await confirmDelete();
+		send(enter);
+		await vi.waitFor(() => expect(existsSync(file)).toBe(false));
+		expect(host.rows()).toHaveLength(1);
+		expect(created.every((h) => h.faux.state.callCount === 0)).toBe(true);
+		send("\x1b");
+	} finally {
+		await cleanup();
+	}
+}, 15000);
 
 it("restores native history once, previews references, and guards direct commands", async () => {
 	const { cwd, created, send, host, active, ready, device, cleanup } = await startHost("disk");

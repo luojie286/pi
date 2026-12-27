@@ -15,7 +15,7 @@ import type { SessionInfo } from "../../../core/session-manager.ts";
 import type { InteractiveModeOptions } from "../interactive-mode.ts";
 import { type Action, clean, Panel, type Row } from "./panel.ts";
 import { createChild, Tab } from "./pi-adapter.ts";
-import { type Identity, Project, Registry } from "./registry.ts";
+import { canonical, type Identity, Project, Registry } from "./registry.ts";
 import { initialStatus, label, reduceStatus, summary, type Update } from "./status.ts";
 import { TerminalGate } from "./terminal-gate.ts";
 import { WritePolicy } from "./write-policy.ts";
@@ -164,6 +164,26 @@ export class KasaneHost {
 			footer: { invalidate() {}, render: (width) => [truncateToWidth(this.footer(tab), width)] },
 			update: (event) => this.update(tab, event),
 			command: (text) => this.command(tab, text),
+			resume: (info) => this.dispatch(() => this.open("", info)),
+			deleteBlockReason: (path) => {
+				const file = canonical(path);
+				if (this.tabForFile(file) || this.isOpening(file)) {
+					return "该会话仍在使用，请先在会话面板按 D 关闭，再用 /resume 删除";
+				}
+				return undefined;
+			},
+			renameOpenSession: (path, name) => {
+				const file = canonical(path);
+				const target = this.tabForFile(file);
+				if (target && target.status.phase !== "closing") {
+					target.session.setSessionName(name);
+				} else if (target || this.isOpening(file)) {
+					this.warn("会话正在打开或关闭，请稍后重试");
+				} else {
+					return false;
+				}
+				return true;
+			},
 			shortcuts: (keys) => {
 				this.keys.reload();
 				tab.toggleKeys = availableKeys(this.keys, keys);
@@ -263,6 +283,14 @@ export class KasaneHost {
 		}
 	}
 
+	private tabForFile(file: string) {
+		return [...this.registry.tabs.values()].find((tab) => tab.file === file);
+	}
+
+	private isOpening(file: string) {
+		return [...this.pending.keys()].some((entry) => entry.file === file);
+	}
+
 	private command(tab: Tab, text: string) {
 		const [action] = text.split(/\s+/, 1);
 		if (action === "/kasane" || action === "/new" || action === "/resume") {
@@ -270,7 +298,7 @@ export class KasaneHost {
 				if (tab !== this.registry.active) return;
 				if (text === "/kasane") this.panel();
 				else if (text === "/kasane quit") this.confirmQuit();
-				else if (action === "/resume") this.history();
+				else if (action === "/resume") tab.mode.showSessionSelector();
 				else if (action === "/new" || /^\/kasane\s+new(?:\s|$)/.test(text))
 					this.open(text.replace(/^\/(?:kasane\s+)?new\s*/, ""));
 				else this.warn("用法 /kasane · /kasane new 名称 · /kasane quit");
