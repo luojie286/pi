@@ -30,6 +30,7 @@ interface PanelOptions {
 	height: () => number;
 	dispatch: (action: Action) => void;
 	foreground?: () => string;
+	notice?: () => string | undefined;
 }
 
 export function clean(value: string) {
@@ -153,7 +154,9 @@ export class Panel implements Component {
 				`${foreground ? `Foreground: ${clean(foreground)}` : ""}${this.filter ? `   search  ${this.filter}` : ""}`,
 			),
 		];
-		const count = Math.max(1, Math.floor(this.options.height() * 0.9) - 6);
+		const notice = this.options.notice?.();
+		if (notice) lines.push(...wrapTextWithAnsi(clean(notice), w).map((text) => line(theme.fg("warning", text))));
+		const count = Math.max(1, Math.floor(this.options.height() * 0.9) - lines.length - 4);
 		const cursor = rows.findIndex((r) => r.id === this.selection);
 		const offset = Math.max(0, Math.min(rows.length - count, cursor - Math.floor(count / 2)));
 		const details = w >= 78 ? 20 : 0;

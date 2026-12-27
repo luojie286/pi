@@ -260,6 +260,101 @@ it("maps the command-line startup session to its manifest entry when the file is
 	}
 }, 20000);
 
+it("keeps a selected live session in the foreground when an older startup finishes", async () => {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			for (const title of ["Background task", "Current task"]) {
+				const manager = writeSeedSession(cwd, sessionDir, title);
+				await store.add({ sessionFile: manager.getSessionFile()!, title });
+			}
+		},
+		beforeCreateHarness: async (index) => {
+			if (index !== 3) return;
+			entered.resolve();
+			await release.promise;
+		},
+	});
+	try {
+		s.openRow("Background task");
+		await s.ready(1);
+		s.openRow("Current task");
+		await s.ready(2);
+
+		s.send(paste("/new"), enter);
+		await entered.promise;
+		s.openRow("Background task");
+		await s.ready(1);
+
+		release.resolve();
+		await vi.waitFor(() => expect(s.created).toHaveLength(4));
+		await s.settle();
+		expect(s.activeRow()?.title).toBe("Background task");
+	} finally {
+		release.resolve();
+		await s.cleanup();
+	}
+});
+
+it("preserves the newer temporary session and its draft when an older startup finishes last", async () => {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let firstChild = true;
+	const s = await startHost({
+		beforeCreateHarness: async () => {
+			if (!firstChild) return;
+			firstChild = false;
+			entered.resolve();
+			await release.promise;
+		},
+	});
+	try {
+		s.send(paste("/new"), enter);
+		await entered.promise;
+		s.send(paste("/new"), enter);
+		await s.ready(1);
+		const current = s.created[1].session;
+		s.send(paste("Keep this draft"));
+
+		release.resolve();
+		await vi.waitFor(() => expect(s.created).toHaveLength(3));
+		await s.settle();
+		expect(s.host.foregroundSessionId).toBe(current.sessionId);
+		expect(current.extensionRunner.getUIContext().getEditorText()).toBe("Keep this draft");
+	} finally {
+		release.resolve();
+		await s.cleanup();
+	}
+});
+
+it("uses the new manager title immediately when adding the current session", async () => {
+	const s = await startHost({
+		storage: "disk",
+		firstSessionFrom: ({ cwd, sessionDir }) => writeSeedSession(cwd, sessionDir, "add me", "Native title"),
+	});
+	try {
+		s.device.writes = [];
+		s.send(toggle, "a");
+		await vi.waitFor(() => {
+			const output = plain(s.device.writes);
+			expect(output).toContain("Add Session to Kasane");
+			expect(output).toContain("Native title");
+		});
+		s.send(enter);
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("Manager title"));
+		s.device.writes = [];
+		s.send(paste("New manager title"), enter);
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain("Foreground: New manager title"));
+		expect(s.activeRow()?.title).toBe("New manager title");
+		expect(s.created[0].session.sessionName).toBe("Native title");
+	} finally {
+		await s.cleanup();
+	}
+});
+
 it("removes non-current entries by destroying the runtime, and removing current keeps the session unmanaged", async () => {
 	let alphaFile = "";
 	let betaFile = "";
@@ -930,6 +1025,48 @@ it("continues a timed-out quit automatically when late cleanup finishes", async 
 	}
 }, 15000);
 
+it("waits for a pending manifest change before completing a normal quit", async () => {
+	const s = await startHost({
+		storage: "disk",
+		closeTimeoutMs: 60,
+		prepare: async ({ cwd, sessionDir }) => {
+			const file = writeSeedSession(cwd, sessionDir, "save before quit").getSessionFile()!;
+			await new ManifestStore(cwd, { agentDir: cwd }).add({ sessionFile: file, title: "Before" });
+		},
+	});
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const originalRename = ManifestStore.prototype.rename;
+	const rename = vi.spyOn(ManifestStore.prototype, "rename").mockImplementationOnce(async function (
+		this: ManifestStore,
+		file,
+		title,
+	) {
+		entered.resolve();
+		await release.promise;
+		return originalRename.call(this, file, title);
+	});
+	try {
+		s.selectRow("Before");
+		s.send("r");
+		for (let i = 0; i < "Before".length; i++) s.send("\x1b[3~");
+		s.send(paste("After"), enter);
+		await entered.promise;
+
+		await s.host.quit();
+		expect(s.device.stops).toBe(0);
+		release.resolve();
+		await s.run;
+		expect((await new ManifestStore(s.cwd, { agentDir: s.cwd }).load()).map((entry) => entry.title)).toEqual([
+			"After",
+		]);
+	} finally {
+		release.resolve();
+		await s.cleanup();
+		rename.mockRestore();
+	}
+}, 15000);
+
 it("allows retrying quit with Ctrl+D and forcing quit with Ctrl+C after a cleanup timeout", async () => {
 	const s = await startHost({ storage: "disk", closeTimeoutMs: 60 });
 	try {
@@ -1083,6 +1220,47 @@ it("re-checks read-only inside the shell lock so toggling read-only while queued
 		await s.cleanup();
 	}
 }, 20000);
+
+it.each([
+	{ mode: "local fallback", customOperations: false },
+	{ mode: "extension operations", customOperations: true },
+])(
+	"cancels a pending user_bash handoff to $mode",
+	async ({ customOperations }) => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const s = await startHost({
+			extensionFactories: [
+				(pi) => {
+					pi.on("user_bash", async () => {
+						started.resolve();
+						await release.promise;
+						if (customOperations) return { operations: { exec: async () => ({ exitCode: 0 }) } };
+					});
+				},
+			],
+		});
+		const executeBash = vi.spyOn(s.created[0].session, "executeBash").mockResolvedValue({
+			output: "",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+		});
+		try {
+			s.send(paste("!echo queued"), enter);
+			await started.promise;
+			s.send(esc);
+			release.resolve();
+			await vi.waitFor(() => expect(s.host.foregroundStatus?.lastResult).toBe("aborted"));
+			expect(executeBash).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await s.cleanup();
+			executeBash.mockRestore();
+		}
+	},
+	15000,
+);
 
 it("does not reject host.run when a pending /new startup times out during quit and disposes late arrivals", async () => {
 	const startupGate = Promise.withResolvers<void>();

@@ -29,8 +29,8 @@ export interface LockWaitOptions {
 	/** Aborts lock waiting only. Once acquired, fn() owns cancellation via its own signal handling. */
 	signal?: AbortSignal;
 	timeoutMs?: number;
-	/** Balanced notification: every waiting:true is followed by one waiting:false before fn runs or the call rejects. */
-	onWait?: (state: LockWaitState) => void;
+	/** Each queued request has a matching start and end notification with the same id. */
+	onWait?: (state: LockWaitState, id: symbol) => void;
 }
 
 export interface LockTableOptions {
@@ -206,24 +206,26 @@ export class LockTable {
 		try {
 			for (const target of targets) {
 				const remaining = Number.isFinite(timeoutMs) ? Math.max(0, deadline - Date.now()) : timeoutMs;
-				let waiting = false;
+				let waitId: symbol | undefined;
 				try {
 					const release = await this.backend.acquire(target.key, {
 						signal: options.signal,
 						timeoutMs: remaining,
 						label: kind === "file" ? `file lock ${target.display}` : "shell lock",
 						onWaitStart: () => {
-							waiting = true;
+							if (!options.onWait) return;
+							waitId = Symbol();
 							options.onWait?.(
 								kind === "file"
 									? { waiting: true, kind: "file", path: target.display }
 									: { waiting: true, kind: "shell" },
+								waitId,
 							);
 						},
 					});
 					releases.push(release);
 				} finally {
-					if (waiting) options.onWait?.({ waiting: false });
+					if (waitId) options.onWait?.({ waiting: false }, waitId);
 				}
 			}
 			if (options.signal?.aborted) throw new Error("Operation aborted");

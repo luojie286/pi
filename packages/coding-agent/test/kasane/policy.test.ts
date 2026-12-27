@@ -251,3 +251,33 @@ it("locks shell execution across bash tool and direct executeBash, times out to 
 		d.cleanup();
 	}
 });
+
+it("blocks direct shell execution when the session becomes read-only during lock acquisition", async () => {
+	const h = await createHarness({ initialActiveToolNames: ["read", "bash"] });
+	const locks = new LockTable({ cwd: h.tempDir, backend: new MemoryLockBackend() });
+	const acquired = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const holding = locks.withShellLock({}, async () => {
+		acquired.resolve();
+		await release.promise;
+	});
+	try {
+		await acquired.promise;
+		h.session.setToolLocks(locks);
+		const waiting = vi.fn();
+		h.session.onToolLockWait = waiting;
+		const exec = vi.fn(async () => ({ exitCode: 0 }));
+		const completion = expect(
+			h.session.executeBash("echo queued", undefined, { operations: { exec } }),
+		).rejects.toThrow("read-only");
+		expect(waiting).toHaveBeenCalledWith({ waiting: true, kind: "shell" }, expect.any(Symbol));
+		h.session.setToolFilter(readOnly);
+		release.resolve();
+		await completion;
+		expect(exec).not.toHaveBeenCalled();
+	} finally {
+		release.resolve();
+		await holding;
+		h.cleanup();
+	}
+});

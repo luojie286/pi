@@ -14,6 +14,7 @@ export interface ManagedView {
 	child: boolean;
 	footer: Component;
 	command(text: string): boolean;
+	beginSessionSelection(): void;
 	resume(info: SessionInfo): void;
 	forkEntry(entryId: string, selectedText: string): void;
 	deleteBlockReason(path: string): string | undefined;
@@ -120,7 +121,7 @@ export class Tab implements Identity {
 			} else if (event.type === "tool_execution_end") this.tools.delete(event.toolCallId);
 			hooks.update(event);
 		});
-		this.session.onToolLockWait = (state) => hooks.update({ type: "lock_wait", state });
+		this.session.onToolLockWait = (state, id) => hooks.update({ type: "lock_wait", state, id });
 	}
 
 	get session() {
@@ -146,7 +147,7 @@ export class Tab implements Identity {
 		const details = [this.title];
 		if (this.mode.pendingCount > 0) details.push(`queue ${this.mode.pendingCount}`);
 		if (this.mode.hasDraft) details.push("unsent draft");
-		if (this.status.lock) details.push(label(this.status));
+		if (this.status.lockWaits?.size) details.push(label(this.status));
 		if (this.mode.hasDraft) details.push("unsent draft");
 		if (this.status.bash) details.push(`shell ${this.status.bash}`);
 		details.push(...this.tools.values());

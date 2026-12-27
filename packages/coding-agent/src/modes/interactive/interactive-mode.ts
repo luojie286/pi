@@ -5792,6 +5792,7 @@ export class InteractiveMode {
 	}
 
 	showUserMessageSelector(): void {
+		this.options.managed?.beginSessionSelection();
 		const userMessages = this.session.getUserMessagesForForking();
 
 		if (userMessages.length === 0) {
@@ -6007,6 +6008,7 @@ export class InteractiveMode {
 	}
 
 	showSessionSelector(): void {
+		this.options.managed?.beginSessionSelection();
 		this.openSessionSelector();
 	}
 
@@ -7371,6 +7373,8 @@ export class InteractiveMode {
 						excludeFromContext,
 						cwd: this.sessionManager.getCwd(),
 					});
+					// A handler may await setup before handing off to the shell. Honor cancellation before that handoff.
+					if (signal.aborted && !emitted?.result) return { status: "aborted" };
 					return { status: "ok", result: emitted };
 				} catch {
 					// The extension runner already reported the error. Fail closed: never run locally (#9068).

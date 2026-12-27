@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { createReadStream, existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { getAgentDir } from "../../../config.ts";
 import { type FileEntry, SessionManager } from "../../../core/session-manager.ts";
 import { canonical } from "./registry.ts";
@@ -48,9 +49,9 @@ interface StoredEntry {
 	worktree?: string;
 }
 
-interface StoredManifest {
-	root: string;
-	entries: StoredEntry[];
+interface ManifestSnapshot {
+	items: ManifestEntry[];
+	invalidEntries: unknown[];
 }
 
 export function manifestProjectKey(root: string): string {
@@ -105,21 +106,28 @@ function toStoredEntry(entry: ManifestEntry): StoredEntry {
 
 /** Same rule SessionManager._hasConversation() uses to create a file on disk. */
 async function hasConversation(file: string): Promise<boolean> {
-	const text = await readFile(file, "utf8").catch(() => undefined);
-	if (text === undefined) return false;
-	for (const line of text.split("\n")) {
-		if (!line.trim()) continue;
-		let entry: FileEntry | undefined;
-		try {
-			entry = JSON.parse(line) as FileEntry;
-		} catch {
-			continue;
+	const stream = createReadStream(file, { encoding: "utf8" });
+	const lines = createInterface({ input: stream, crlfDelay: Infinity });
+	try {
+		for await (const line of lines) {
+			if (!line.trim()) continue;
+			let entry: FileEntry | undefined;
+			try {
+				entry = JSON.parse(line) as FileEntry;
+			} catch {
+				continue;
+			}
+			if (entry?.type === "message" && (entry.message?.role === "user" || entry.message?.role === "assistant")) {
+				return true;
+			}
 		}
-		if (entry?.type === "message" && (entry.message?.role === "user" || entry.message?.role === "assistant")) {
-			return true;
-		}
+		return false;
+	} catch {
+		return false;
+	} finally {
+		lines.close();
+		stream.destroy();
 	}
-	return false;
 }
 
 export class ManifestStore {
@@ -127,6 +135,7 @@ export class ManifestStore {
 	readonly key: string;
 	readonly path: string;
 	private items: ManifestEntry[] = [];
+	private invalidEntries: unknown[] = [];
 	private loaded = false;
 	private revision = 0;
 	private loading?: Promise<ManifestEntry[]>;
@@ -140,6 +149,10 @@ export class ManifestStore {
 
 	get entries(): ManifestEntry[] {
 		return this.items.map((entry) => ({ ...entry }));
+	}
+
+	get invalidEntryCount(): number {
+		return this.invalidEntries.length;
 	}
 
 	has(sessionFile: string): boolean {
@@ -159,14 +172,23 @@ export class ManifestStore {
 				} while (this.saving !== saving);
 				// Read synchronously with the loop exit so no persist can interleave here.
 				const startRevision = this.revision;
-				const items = await this.readFromDisk();
+				const snapshot = await this.readFromDisk();
 				// Local add/remove/rename during the read are newer than this snapshot.
-				if (this.revision === startRevision) this.items = items;
+				if (this.revision === startRevision) {
+					this.items = snapshot.items;
+					this.invalidEntries = snapshot.invalidEntries;
+				}
 				this.loaded = true;
 				return this.entries;
-			})().finally(() => {
-				this.loading = undefined;
-			});
+			})()
+				.catch((error: unknown) => {
+					// Keep the last visible entries, but revalidate before overwriting a damaged manifest.
+					this.loaded = false;
+					throw error;
+				})
+				.finally(() => {
+					this.loading = undefined;
+				});
 		}
 		return this.loading;
 	}
@@ -247,77 +269,63 @@ export class ManifestStore {
 	}
 
 	private async ensureLoaded(): Promise<void> {
-		if (!this.loaded) await this.load();
+		if (!this.loaded || this.loading) await this.load();
 	}
 
-	private async readFromDisk(): Promise<ManifestEntry[]> {
+	private invalidManifest(reason: string): Error {
+		return new Error(
+			`${reason} at ${this.path}. Move the file aside as a backup, reopen the manager and use A to rebuild the list from session history.`,
+		);
+	}
+
+	private async readFromDisk(): Promise<ManifestSnapshot> {
 		const content = await readFile(this.path, "utf8").catch((error: unknown) => {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 			throw error;
 		});
-		if (content === undefined) return [];
+		if (content === undefined) return { items: [], invalidEntries: [] };
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(content);
 		} catch {
-			throw new Error(`Invalid Kasane manifest JSON: ${this.path}`);
+			throw this.invalidManifest("Invalid Kasane manifest JSON");
 		}
 		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-			throw new Error(`Invalid Kasane manifest: ${this.path}`);
+			throw this.invalidManifest("Invalid Kasane manifest");
 		}
 		const data = parsed as Record<string, unknown>;
 		if (typeof data.root !== "string" || canonical(data.root) !== this.root) {
-			throw new Error(`Kasane manifest root does not match this project: ${this.path}`);
+			throw this.invalidManifest("Kasane manifest root does not match this project");
 		}
 		if (!Array.isArray(data.entries)) {
-			throw new Error(`Kasane manifest entries must be an array: ${this.path}`);
+			throw this.invalidManifest("Kasane manifest entries must be an array");
 		}
 
 		const seen = new Set<string>();
-		const result: ManifestEntry[] = [];
-		for (const [index, rawItem] of data.entries.entries()) {
-			if (typeof rawItem !== "object" || rawItem === null) {
-				throw new Error(`Invalid Kasane manifest entry at index ${index}: ${this.path}`);
+		const snapshot: ManifestSnapshot = { items: [], invalidEntries: [] };
+		for (const rawItem of data.entries) {
+			try {
+				const stored = parseStoredEntry(rawItem);
+				if (stored) {
+					const fileKey = canonical(stored.sessionFile);
+					if (seen.has(fileKey)) continue;
+					const availability = checkSessionAvailability(stored.sessionFile, stored.sessionId);
+					snapshot.items.push({ ...stored, ...availability });
+					seen.add(fileKey);
+					continue;
+				}
+			} catch {
+				// A malformed path can fail realpath even after the stored fields passed validation.
 			}
-			const { sessionFile, sessionId, title, addedAt, cwd, worktree } = rawItem as Record<string, unknown>;
-			if (
-				typeof sessionFile !== "string" ||
-				!sessionFile ||
-				typeof sessionId !== "string" ||
-				!sessionId ||
-				typeof title !== "string" ||
-				!title.trim() ||
-				typeof addedAt !== "number" ||
-				!Number.isFinite(addedAt) ||
-				(cwd !== undefined && typeof cwd !== "string") ||
-				(worktree !== undefined && typeof worktree !== "string")
-			) {
-				throw new Error(`Invalid Kasane manifest entry at index ${index}: ${this.path}`);
-			}
-			const stored: StoredEntry = {
-				sessionFile: normalizeFilePath(sessionFile),
-				sessionId,
-				title: title.trim(),
-				addedAt,
-				...(cwd !== undefined ? { cwd } : {}),
-				...(worktree !== undefined ? { worktree } : {}),
-			};
-			const fileKey = canonical(stored.sessionFile);
-			if (seen.has(fileKey)) continue;
-			seen.add(fileKey);
-			const availability = checkSessionAvailability(stored.sessionFile, stored.sessionId);
-			result.push(
-				availability.available
-					? { ...stored, available: true }
-					: { ...stored, available: false, unavailableReason: availability.unavailableReason },
-			);
+			snapshot.invalidEntries.push(rawItem);
 		}
-		return result;
+		return snapshot;
 	}
 
 	private persist(): Promise<void> {
 		// Snapshot synchronously so later mutations cannot alter a queued write.
-		const manifest: StoredManifest = { root: this.root, entries: this.items.map(toStoredEntry) };
+		// Preserve malformed records so later saves keep the data available for manual repair.
+		const manifest = { root: this.root, entries: [...this.items.map(toStoredEntry), ...this.invalidEntries] };
 		const payload = `${JSON.stringify(manifest, null, 2)}\n`;
 		const target = this.path;
 		const next = this.saving.then(async () => {
@@ -329,4 +337,32 @@ export class ManifestStore {
 		this.saving = next.catch(() => {});
 		return next;
 	}
+}
+
+function parseStoredEntry(rawItem: unknown): StoredEntry | undefined {
+	if (typeof rawItem !== "object" || rawItem === null) return undefined;
+	const { sessionFile, sessionId, title, addedAt, cwd, worktree } = rawItem as Record<string, unknown>;
+	if (
+		typeof sessionFile !== "string" ||
+		!sessionFile ||
+		sessionFile.includes("\0") ||
+		typeof sessionId !== "string" ||
+		!sessionId ||
+		typeof title !== "string" ||
+		!title.trim() ||
+		typeof addedAt !== "number" ||
+		!Number.isFinite(addedAt) ||
+		(cwd !== undefined && typeof cwd !== "string") ||
+		(worktree !== undefined && typeof worktree !== "string")
+	) {
+		return undefined;
+	}
+	return {
+		sessionFile: normalizeFilePath(sessionFile),
+		sessionId,
+		title: title.trim(),
+		addedAt,
+		...(cwd !== undefined ? { cwd } : {}),
+		...(worktree !== undefined ? { worktree } : {}),
+	};
 }

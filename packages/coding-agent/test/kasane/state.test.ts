@@ -39,28 +39,36 @@ it("P0-04: waits for settlement through retry, deduplicates and prioritizes abor
 	expect(label(status)).toBe("aborted");
 });
 
-it("labels not-started, starting, lock-wait and unavailable states and clears locks on settle", () => {
+it("displays the remaining lock waits after a parallel wait or turn ends", () => {
 	expect(label({ ...initialStatus(), phase: "not_started" })).toBe("not started");
 	expect(label(initialStatus())).toBe("starting");
 	expect(label({ ...initialStatus(), phase: "not_started", unavailable: true })).toBe("unavailable");
 
-	let status = reduceStatus({ ...initialStatus(), phase: "ready" }, { type: "agent_start" }, false, 1);
-	status = reduceStatus(
-		status,
-		{ type: "lock_wait", state: { waiting: true, kind: "file", path: "/tmp/a.ts" } },
-		false,
-		2,
-	);
+	let status = initialStatus();
+	let now = 0;
+	const send = (event: Update) => {
+		status = reduceStatus(status, event, false, ++now);
+	};
+	const a = Symbol();
+	const b = Symbol();
+	const shell = Symbol();
+	send({ type: "ready" });
+	send({ type: "agent_start" });
+	send({ type: "lock_wait", id: a, state: { waiting: true, kind: "file", path: "/tmp/a.ts" } });
+	send({ type: "lock_wait", id: b, state: { waiting: true, kind: "file", path: "/tmp/b.ts" } });
 	expect(label(status)).toBe("file lock: /tmp/a.ts");
 	expect(summary([status])).toBe("1 running · 0 waiting");
-	status = reduceStatus(status, { type: "lock_wait", state: { waiting: false } }, false, 3);
+	send({ type: "lock_wait", id: a, state: { waiting: false } });
+	expect(label(status)).toBe("file lock: /tmp/b.ts");
+	send({ type: "lock_wait", id: b, state: { waiting: false } });
 	expect(label(status)).toBe("running");
 
-	status = reduceStatus(status, { type: "lock_wait", state: { waiting: true, kind: "shell" } }, false, 4);
+	// A direct shell can still be queued after a concurrently running agent turn settles.
+	send({ type: "lock_wait", id: shell, state: { waiting: true, kind: "shell" } });
+	send({ type: "agent_settled", aborted: false });
 	expect(label(status)).toBe("shell lock");
-	// Settlement clears any leftover lock marker even if a tool exited abruptly.
-	status = reduceStatus(status, { type: "agent_settled", aborted: false }, false, 5);
-	expect(status.lock).toBeUndefined();
+	send({ type: "lock_wait", id: shell, state: { waiting: false } });
+	expect(status.lockWaits).toBeUndefined();
 	expect(label(status)).toBe("idle");
 	// Not-started and unavailable entries do not inflate running/waiting totals.
 	expect(summary([{ ...initialStatus(), phase: "not_started" }])).toBe("0 running · 0 waiting");

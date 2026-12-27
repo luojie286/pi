@@ -49,6 +49,7 @@ import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
 import {
+	type ResolveCliModelResult,
 	resolveCliModel,
 	resolveModelScope,
 	resolveModelScopeFromModels,
@@ -503,6 +504,7 @@ export async function createSessionManager(
 
 function buildSessionOptions(
 	parsed: Args,
+	cliModel: ResolveCliModelResult | undefined,
 	scopedModels: ScopedModel[],
 	hasExistingSession: boolean,
 	modelRuntime: ModelRuntime,
@@ -525,26 +527,19 @@ function buildSessionOptions(
 			message: `--provider requires --model (for example: --provider ${parsed.provider} --model <pattern>)`,
 		});
 	}
-	if (parsed.model) {
-		const resolved = resolveCliModel({
-			cliProvider: parsed.provider,
-			cliModel: parsed.model,
-			cliThinking: parsed.thinking,
-			inlineApiKey: Boolean(parsed.apiKey),
-			modelRuntime,
-		});
-		if (resolved.warning) {
-			diagnostics.push({ type: "warning", message: resolved.warning });
+	if (cliModel) {
+		if (cliModel.warning) {
+			diagnostics.push({ type: "warning", message: cliModel.warning });
 		}
-		if (resolved.error) {
-			diagnostics.push({ type: "error", message: resolved.error });
+		if (cliModel.error) {
+			diagnostics.push({ type: "error", message: cliModel.error });
 		}
-		if (resolved.model) {
-			options.model = resolved.model;
+		if (cliModel.model) {
+			options.model = cliModel.model;
 			// Allow "--model <pattern>:<thinking>" as a shorthand.
 			// Explicit --thinking still takes precedence (applied later).
-			if (!parsed.thinking && resolved.thinkingLevel) {
-				options.thinkingLevel = resolved.thinkingLevel;
+			if (!parsed.thinking && cliModel.thinkingLevel) {
+				options.thinkingLevel = cliModel.thinkingLevel;
 				cliThinkingFromModel = true;
 			}
 		}
@@ -606,31 +601,17 @@ function buildSessionOptions(
 	return { options, cliThinkingFromModel, diagnostics };
 }
 
-/** Best-effort provider for pre-injecting CLI --api-key before model scope resolution filters by auth. */
+/** Infer key ownership only when the unfiltered model scope identifies a single provider. */
 function resolveApiKeyProviderForScope(
-	parsed: Args,
 	modelPatterns: string[] | undefined,
 	modelRuntime: ModelRuntime,
 ): string | undefined {
-	// Explicit --model decides key ownership first, using the same resolver as buildSessionOptions.
-	if (parsed.model) {
-		return resolveCliModel({
-			cliProvider: parsed.provider,
-			cliModel: parsed.model,
-			cliThinking: parsed.thinking,
-			inlineApiKey: Boolean(parsed.apiKey),
-			modelRuntime,
-		}).model?.provider;
-	}
 	if (!modelPatterns || modelPatterns.length === 0) return undefined;
-	let candidates = resolveModelScopeFromModels(modelPatterns, modelRuntime.getModels()).scopedModels.map(
-		(scoped) => scoped.model,
+	const providers = new Set(
+		resolveModelScopeFromModels(modelPatterns, modelRuntime.getModels()).scopedModels.map(
+			({ model }) => model.provider,
+		),
 	);
-	if (parsed.provider) {
-		const wanted = parsed.provider.toLowerCase();
-		candidates = candidates.filter((model) => model.provider.toLowerCase() === wanted);
-	}
-	const providers = new Set(candidates.map((model) => model.provider));
 	return providers.size === 1 ? [...providers][0] : undefined;
 }
 
@@ -908,28 +889,43 @@ export async function main(args: string[], options?: MainOptions) {
 		];
 
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
-		// Inject CLI --api-key before resolveModelScope() (which queries available/authenticated models).
-		let preInjectedProvider: string | undefined;
+		const sessionArgs = child
+			? { ...parsed, provider: undefined, model: undefined, thinking: undefined, apiKey: undefined }
+			: parsed;
+		const cliModelOptions = {
+			cliProvider: sessionArgs.provider,
+			cliModel: sessionArgs.model,
+			cliThinking: sessionArgs.thinking,
+			inlineApiKey: Boolean(sessionArgs.apiKey),
+			modelRuntime,
+		};
+		const cliKeyModel = sessionArgs.apiKey && sessionArgs.model ? resolveCliModel(cliModelOptions) : undefined;
+		let startupApiKeyProvider: string | undefined;
 		if (child && cliRuntimeApiKey) {
 			await modelRuntime.setRuntimeApiKey(cliRuntimeApiKey.provider, cliRuntimeApiKey.key);
-		} else if (!child && parsed.apiKey) {
-			const preProvider = resolveApiKeyProviderForScope(parsed, modelPatterns, modelRuntime);
-			if (preProvider) {
-				await modelRuntime.setRuntimeApiKey(preProvider, parsed.apiKey);
-				preInjectedProvider = preProvider;
-				cliRuntimeApiKey = { provider: preProvider, key: parsed.apiKey };
+		} else if (sessionArgs.apiKey) {
+			// Existing credentials affect scoped model selection, so decide key ownership before filtering by auth.
+			if (cliKeyModel) {
+				startupApiKeyProvider = cliKeyModel.model?.provider;
+			} else if (!sessionArgs.provider) {
+				startupApiKeyProvider = resolveApiKeyProviderForScope(modelPatterns, modelRuntime);
+			}
+			if (startupApiKeyProvider) {
+				await modelRuntime.setRuntimeApiKey(startupApiKeyProvider, sessionArgs.apiKey);
 			}
 		}
 		const scopedModels =
 			modelPatterns && modelPatterns.length > 0
 				? await resolveModelScope(modelPatterns, modelRuntime, { signal: AbortSignal.timeout(15_000) })
 				: [];
+		const cliModel = cliKeyModel ?? (sessionArgs.model ? resolveCliModel(cliModelOptions) : undefined);
 		const {
 			options: sessionOptions,
 			cliThinkingFromModel,
 			diagnostics: sessionOptionDiagnostics,
 		} = buildSessionOptions(
-			child ? { ...parsed, provider: undefined, model: undefined, thinking: undefined, apiKey: undefined } : parsed,
+			sessionArgs,
+			cliModel,
 			scopedModels,
 			sessionManager.buildSessionContext().messages.length > 0,
 			modelRuntime,
@@ -937,20 +933,14 @@ export async function main(args: string[], options?: MainOptions) {
 		);
 		diagnostics.push(...sessionOptionDiagnostics);
 
-		if (!child && parsed.apiKey) {
-			if (!sessionOptions.model) {
+		if (sessionArgs.apiKey) {
+			if (startupApiKeyProvider && sessionOptions.model?.provider === startupApiKeyProvider) {
+				cliRuntimeApiKey = { provider: startupApiKeyProvider, key: sessionArgs.apiKey };
+			} else if (!sessionOptionDiagnostics.some((diagnostic) => diagnostic.type === "error")) {
 				diagnostics.push({
 					type: "error",
-					message: "--api-key requires a model to be specified via --model, --provider/--model, or --models",
+					message: "--api-key requires an explicit --model or a model scope that identifies a single provider",
 				});
-			} else {
-				const finalProvider = sessionOptions.model.provider;
-				// Never leave the CLI key bound to two providers if pre-injection disagreed with the final model.
-				if (preInjectedProvider && preInjectedProvider !== finalProvider) {
-					await modelRuntime.removeRuntimeApiKey(preInjectedProvider);
-				}
-				await modelRuntime.setRuntimeApiKey(finalProvider, parsed.apiKey);
-				cliRuntimeApiKey = { provider: finalProvider, key: parsed.apiKey };
 			}
 		}
 		const created = await createAgentSessionFromServices({

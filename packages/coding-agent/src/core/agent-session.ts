@@ -57,7 +57,7 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
-import type { LockWaitState } from "../modes/interactive/kasane/locks.ts";
+import type { LockWaitOptions } from "../modes/interactive/kasane/locks.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -267,15 +267,8 @@ function withoutDeletedHeaders(headers: ProviderHeaders | undefined): Record<str
 
 /** Per-file and shell locks wrapping built-in mutating tool execution. */
 export interface SessionToolLocks {
-	withFileLock<T>(
-		path: string,
-		options: { signal?: AbortSignal; onWait?: (state: LockWaitState) => void },
-		fn: () => T | Promise<T>,
-	): Promise<T>;
-	withShellLock<T>(
-		options: { signal?: AbortSignal; onWait?: (state: LockWaitState) => void },
-		fn: () => T | Promise<T>,
-	): Promise<T>;
+	withFileLock<T>(path: string, options: LockWaitOptions, fn: () => T | Promise<T>): Promise<T>;
+	withShellLock<T>(options: LockWaitOptions, fn: () => T | Promise<T>): Promise<T>;
 }
 
 export interface AgentSessionConfig {
@@ -1619,7 +1612,7 @@ export class AgentSession {
 	private unrestrictedTools?: string[];
 	private _toolLocks?: SessionToolLocks;
 	/** Reports file/shell lock queue transitions to the host UI. */
-	onToolLockWait?: (state: LockWaitState) => void;
+	onToolLockWait?: LockWaitOptions["onWait"];
 
 	/** Set or clear file/shell locks. Installed per session and re-applied on reload. */
 	setToolLocks(locks?: SessionToolLocks): void {
@@ -1637,8 +1630,10 @@ export class AgentSession {
 					const locks = this._toolLocks;
 					if (!locks) return tool.execute(toolCallId, params, signal, onUpdate);
 					const path = resolveToCwd((params as { path: string }).path, this._cwd);
-					return locks.withFileLock(path, { signal, onWait: (state) => this.onToolLockWait?.(state) }, () =>
-						tool.execute(toolCallId, params, signal, onUpdate),
+					return locks.withFileLock(
+						path,
+						{ signal, onWait: (state, id) => this.onToolLockWait?.(state, id) },
+						() => tool.execute(toolCallId, params, signal, onUpdate),
 					);
 				},
 			};
@@ -1649,7 +1644,7 @@ export class AgentSession {
 				execute: (toolCallId, params, signal, onUpdate) => {
 					const locks = this._toolLocks;
 					if (!locks) return tool.execute(toolCallId, params, signal, onUpdate);
-					return locks.withShellLock({ signal, onWait: (state) => this.onToolLockWait?.(state) }, () =>
+					return locks.withShellLock({ signal, onWait: (state, id) => this.onToolLockWait?.(state, id) }, () =>
 						tool.execute(toolCallId, params, signal, onUpdate),
 					);
 				},
@@ -4124,7 +4119,7 @@ export class AgentSession {
 		try {
 			if (this._toolLocks) {
 				return await this._toolLocks.withShellLock(
-					{ signal: abortController.signal, onWait: (state) => this.onToolLockWait?.(state) },
+					{ signal: abortController.signal, onWait: (state, id) => this.onToolLockWait?.(state, id) },
 					() => fn(abortController.signal),
 				);
 			}
@@ -4150,6 +4145,8 @@ export class AgentSession {
 
 		try {
 			const run = async () => {
+				// The session may have become read-only while execution was waiting for the shell lock.
+				this.assertShellAllowed();
 				const result = await executeBashWithOperations(
 					resolvedCommand,
 					this.sessionManager.getCwd(),
@@ -4167,7 +4164,7 @@ export class AgentSession {
 			};
 			if (this._toolLocks) {
 				return await this._toolLocks.withShellLock(
-					{ signal: abortController.signal, onWait: (state) => this.onToolLockWait?.(state) },
+					{ signal: abortController.signal, onWait: (state, id) => this.onToolLockWait?.(state, id) },
 					run,
 				);
 			}

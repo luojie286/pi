@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { CreateAgentSessionRuntimeFactory } from "../../src/core/agent-session-runtime.ts";
 import { createAgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
+import { ModelRuntime } from "../../src/core/model-runtime.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { main } from "../../src/main.ts";
 
@@ -144,16 +145,7 @@ it("injects CLI --api-key before model scope resolution for --models without --p
 	const env = setupKasaneCliEnv();
 	try {
 		const running = main(
-			[
-				"--offline",
-				"--model",
-				"openai/gpt-4.1-mini",
-				"--models",
-				"openai/gpt-4.1-mini",
-				"--api-key",
-				"sk-cli-scope-secret",
-				"--no-session",
-			],
+			["--offline", "--models", "openai/gpt-4.1-mini", "--api-key", "sk-cli-scope-secret", "--no-session"],
 			{ extensionFactories: [] },
 		);
 		await vi.waitFor(
@@ -171,6 +163,39 @@ it("injects CLI --api-key before model scope resolution for --models without --p
 		expect((await first.services.modelRuntime.getAuth("openai"))?.auth.apiKey).toBe("sk-cli-scope-secret");
 
 		await expectExitOnQuit(running);
+	} finally {
+		env.restore();
+	}
+}, 40_000);
+
+it("rejects an ambiguous --api-key scope even if only one of its providers is already authenticated", async () => {
+	const env = setupKasaneCliEnv();
+	vi.stubEnv("ANTHROPIC_API_KEY", "test-existing-key");
+	const exit = vi.spyOn(process, "exit").mockImplementation((code) => {
+		throw new Error(`process.exit(${code})`);
+	});
+	const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+	const setApiKey = vi.spyOn(ModelRuntime.prototype, "setRuntimeApiKey");
+	try {
+		const running = main(
+			[
+				"--offline",
+				"--models",
+				"openai/gpt-4.1-mini,anthropic/claude-haiku-4-5",
+				"--api-key",
+				"test-unassigned-key",
+				"--no-session",
+			],
+			{ extensionFactories: [] },
+		);
+		void running.catch(() => {});
+		await vi.waitFor(() => expect(exit.mock.calls.length > 0 || captured.stopRun !== undefined).toBe(true), {
+			timeout: 20_000,
+		});
+		expect(exit).toHaveBeenCalledWith(1);
+		await expect(running).rejects.toThrow("process.exit(1)");
+		expect(errors.mock.calls.flat().join("\n")).toContain("--api-key requires an explicit --model");
+		expect(setApiKey).not.toHaveBeenCalled();
 	} finally {
 		env.restore();
 	}

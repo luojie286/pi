@@ -107,8 +107,11 @@ export class KasaneHost {
 	private readonly manifest: ManifestStore;
 	private readonly lockBackend: LockBackend = new MemoryLockBackend();
 	private readonly readOnly = new Set<string>();
-	private readonly openingFiles = new Set<string>();
+	private readonly openingFiles = new Map<string, "opening" | "closing">();
 	private readonly pending = new Map<string, Promise<void>>();
+	private readonly pendingManifestChanges = new Set<Promise<void>>();
+	private foregroundRequest?: string;
+	private manifestIssue?: string;
 	private readonly gate: TerminalGate;
 	private readonly first: AgentSessionRuntime;
 	private readonly factory: CreateAgentSessionRuntimeFactory;
@@ -150,12 +153,7 @@ export class KasaneHost {
 		try {
 			// Startup recovery: load manifest before attaching the command-line session
 			// so a startup session that is already listed maps to its manifest entry.
-			let manifestError: unknown;
-			try {
-				await this.manifest.load();
-			} catch (error) {
-				manifestError = error;
-			}
+			await this.refreshManifest();
 			this.gate.start();
 			const firstFile = this.first.session.sessionManager.getSessionFile();
 			const entry = firstFile ? this.entryForFile(canonical(firstFile)) : undefined;
@@ -166,7 +164,7 @@ export class KasaneHost {
 				false,
 				entry?.title,
 			);
-			if (manifestError) this.warn(manifestError);
+			if (this.manifestIssue) this.warn(this.manifestIssue);
 			await this.done.promise;
 		} finally {
 			clearTimeout(this.refreshTimer);
@@ -257,6 +255,9 @@ export class KasaneHost {
 			footer: { invalidate() {}, render: (width) => [truncateToWidth(this.footer(tab), width)] },
 			update: (event) => this.update(tab, event),
 			command: (text) => this.command(tab, text),
+			beginSessionSelection: () => {
+				this.foregroundRequest = undefined;
+			},
 			resume: (info) => this.dispatch(() => this.openFromResume(info)),
 			forkEntry: (entryId, selectedText) => this.dispatch(() => this.forkEntry(tab, entryId, selectedText)),
 			deleteBlockReason: (path) => {
@@ -443,6 +444,7 @@ export class KasaneHost {
 		if (action === "/new" || action === "/resume" || action === "/clone" || action === "/fork") {
 			this.dispatch(() => {
 				if (tab !== this.registry.active) return;
+				this.foregroundRequest = undefined;
 				if (action === "/resume") tab.mode.showSessionSelector();
 				else if (action === "/new") this.newTemporarySession();
 				else if (action === "/clone") this.cloneSession(tab);
@@ -461,7 +463,7 @@ export class KasaneHost {
 		const manager = this.project.create();
 		const file = manager.getSessionFile();
 		const key = file ? canonical(file) : manager.getSessionId();
-		this.startRuntime(manager, "new", undefined, key);
+		this.startRuntime(manager, "new", key);
 	}
 
 	private cloneSession(tab: Tab) {
@@ -495,7 +497,7 @@ export class KasaneHost {
 		const file = manager.getSessionFile();
 		const key = file ? canonical(file) : manager.getSessionId();
 		// Clones/forks open as temporary foreground sessions and never auto-join the manager list.
-		this.startRuntime(manager, "fork", undefined, key, {
+		this.startRuntime(manager, "fork", key, {
 			previousSessionFile: source.getSessionFile(),
 			draftText,
 		});
@@ -504,20 +506,22 @@ export class KasaneHost {
 	private startRuntime(
 		manager: SessionManager,
 		reason: "new" | "resume" | "fork",
-		managerTitle: string | undefined,
 		key: string,
 		options?: { previousSessionFile?: string; draftText?: string },
 	) {
-		if (this.pending.has(key)) return;
+		this.foregroundRequest = key;
 		const identity = this.registry.identify(manager);
-		this.openingFiles.add(key);
+		this.openingFiles.set(key, "opening");
 		this.registry.active?.mode.refreshView();
 		const opening = createChild(this.factory, this.agentDir, manager, reason, options?.previousSessionFile)
 			.then(
 				async (runtime) => {
 					await this.editorReleased;
-					if (this.quitRequested) {
-						await runtime.dispose();
+					if (this.quitting || this.quitRequested || this.foregroundRequest !== key) {
+						// Keep the file reserved until teardown finishes. A later selection can start it again after that.
+						this.openingFiles.set(key, "closing");
+						if (!this.quitting) this.registry.active?.mode.refreshView();
+						await runtime.dispose().catch(() => {});
 						return;
 					}
 					this.dispatch(() => {
@@ -540,7 +544,7 @@ export class KasaneHost {
 									modelFallbackMessage: runtime.modelFallbackMessage,
 								},
 								true,
-								managerTitle,
+								identity.file ? this.entryForFile(identity.file)?.title : undefined,
 							);
 							if (options?.draftText && this.registry.current(attached)) {
 								attached.mode.previewDocument(options.draftText);
@@ -552,12 +556,13 @@ export class KasaneHost {
 					});
 				},
 				(error) => {
-					if (!this.quitting) this.warn(error);
+					if (!this.quitting && this.foregroundRequest === key) this.warn(error);
 				},
 			)
 			.finally(() => {
 				this.pending.delete(key);
 				this.openingFiles.delete(key);
+				if (this.foregroundRequest === key) this.foregroundRequest = undefined;
 				this.registry.active?.mode.refreshView();
 			});
 		this.pending.set(key, opening);
@@ -565,19 +570,21 @@ export class KasaneHost {
 
 	private openManifestEntry(entry: ManifestEntry) {
 		const file = canonical(entry.sessionFile);
+		this.foregroundRequest = file;
 		const live = this.tabForFile(file);
 		if (live) {
 			this.activate(live);
 			return;
 		}
-		if (this.openingFiles.has(file)) return;
-		if (this.knownTabForFile(file)) {
+		const opening = this.openingFiles.get(file);
+		if (opening === "opening") return;
+		if (opening === "closing" || this.knownTabForFile(file)) {
 			this.warn("Session is still closing, try again shortly");
 			return;
 		}
 		const availability = checkSessionAvailability(entry.sessionFile, entry.sessionId);
 		if (!availability.available) {
-			void this.manifest.load().catch(() => {});
+			void this.refreshManifest();
 			this.warn(availability.available ? "Session is unavailable" : availability.unavailableReason);
 			return;
 		}
@@ -592,11 +599,12 @@ export class KasaneHost {
 			this.warn(error);
 			return;
 		}
-		this.startRuntime(manager, "resume", entry.title, file);
+		this.startRuntime(manager, "resume", file);
 	}
 
 	private openFromResume(info: SessionInfo) {
 		const file = canonical(info.path);
+		this.foregroundRequest = file;
 		const entry = this.entryForFile(file);
 		if (entry) {
 			this.openManifestEntry(entry);
@@ -607,7 +615,9 @@ export class KasaneHost {
 			this.activate(live);
 			return;
 		}
-		if (this.knownTabForFile(file)) {
+		const opening = this.openingFiles.get(file);
+		if (opening === "opening") return;
+		if (opening === "closing" || this.knownTabForFile(file)) {
 			this.warn("Session is still closing, try again shortly");
 			return;
 		}
@@ -618,7 +628,7 @@ export class KasaneHost {
 			this.warn(error);
 			return;
 		}
-		this.startRuntime(manager, "resume", undefined, file);
+		this.startRuntime(manager, "resume", file);
 	}
 
 	/** Whether the manager panel overlay is currently open. */
@@ -640,10 +650,11 @@ export class KasaneHost {
 		return this.manifest.entries.map((entry) => {
 			const file = canonical(entry.sessionFile);
 			const tab = this.tabForFile(file);
+			const opening = this.openingFiles.get(file);
 			const status: Status = tab
 				? tab.status
-				: this.openingFiles.has(file)
-					? { ...initialStatus(), phase: "opening" }
+				: opening
+					? { ...initialStatus(), phase: opening }
 					: {
 							...initialStatus(),
 							phase: "not_started",
@@ -666,21 +677,31 @@ export class KasaneHost {
 		this.overlay = undefined;
 	}
 
+	private async refreshManifest() {
+		try {
+			await this.manifest.load();
+			const count = this.manifest.invalidEntryCount;
+			this.manifestIssue = count
+				? `${count} invalid ${count === 1 ? "entry" : "entries"} hidden. Repair the list at ${this.manifest.path}.`
+				: undefined;
+		} catch (error) {
+			this.manifestIssue = error instanceof Error ? error.message : String(error);
+		}
+	}
+
 	private panel() {
 		this.dismiss();
 		const active = this.registry.active;
 		if (!active) throw new Error("No active session");
 		// Refresh availability flags (files can be deleted via /resume or externally).
-		void this.manifest.load().then(
-			() => {
-				if (this.overlay && this.registry.active === active) active.mode.refreshView();
-			},
-			() => {},
-		);
+		void this.refreshManifest().then(() => {
+			if (this.overlay && this.registry.active === active) active.mode.refreshView();
+		});
 		const panel = new Panel({
 			keys: this.keys,
 			height: () => this.device.rows,
 			rows: () => this.rows(),
+			notice: () => this.manifestIssue,
 			foreground: () => {
 				const current = this.registry.active;
 				if (!current) return "";
@@ -714,14 +735,10 @@ export class KasaneHost {
 				const entry = this.entryForFile(action.id);
 				if (!entry) return;
 				const live = this.tabForFile(canonical(entry.sessionFile));
-				void this.manifest.rename(entry.sessionFile, action.value).then(
-					(updated) =>
-						this.dispatch(() => {
-							if (live && this.registry.current(live)) live.managerTitle = updated.title;
-							this.registry.active?.mode.refreshView();
-						}),
-					(error) => this.warn(error),
-				);
+				this.saveManifestChange(this.manifest.rename(entry.sessionFile, action.value), (updated) => {
+					if (live && this.registry.current(live)) live.managerTitle = updated.title;
+					this.registry.active?.mode.refreshView();
+				});
 				return;
 			}
 			case "readOnly": {
@@ -765,14 +782,10 @@ export class KasaneHost {
 			}
 		}
 		this.readOnly.delete(file);
-		void this.manifest.remove(entry.sessionFile).then(
-			() =>
-				this.dispatch(() => {
-					if (isCurrent) this.dismiss();
-					this.registry.active?.mode.refreshView();
-				}),
-			(error) => this.warn(error),
-		);
+		this.saveManifestChange(this.manifest.remove(entry.sessionFile), () => {
+			if (isCurrent) this.dismiss();
+			this.registry.active?.mode.refreshView();
+		});
 	}
 
 	private startAddFlow() {
@@ -794,19 +807,38 @@ export class KasaneHost {
 						this.dispatch(() => {
 							const title = value || suggestion;
 							this.dismiss();
-							void this.manifest.add({ sessionFile: info.path, sessionId: info.id, title, cwd: info.cwd }).then(
-								() =>
-									this.dispatch(() => {
-										if (this.quitting) return;
-										this.panel();
-									}),
-								(error) => this.warn(error),
+							this.saveManifestChange(
+								this.manifest.add({ sessionFile: info.path, sessionId: info.id, title, cwd: info.cwd }),
+								(entry) => {
+									const live = this.tabForFile(canonical(entry.sessionFile));
+									if (live) live.managerTitle = entry.title;
+									this.panel();
+								},
 							);
 						});
 					});
 				});
 			},
 		});
+	}
+
+	private saveManifestChange<T>(change: Promise<T>, onSaved: (value: T) => void) {
+		// Track the whole change, including any async validation before the write enters the manifest queue.
+		const task = change
+			.then(
+				(value) => {
+					if (!this.quitRequested && !this.quitFinished) this.dispatch(() => onSaved(value));
+				},
+				(error: unknown) => {
+					if (this.quitFinished) return;
+					if (this.quitRequested) this.reportQuitIssue(error instanceof Error ? error.message : String(error));
+					else this.warn(error);
+				},
+			)
+			.finally(() => {
+				this.pendingManifestChanges.delete(task);
+			});
+		this.pendingManifestChanges.add(task);
 	}
 
 	private confirm(message: string, accept: () => void) {
@@ -852,7 +884,7 @@ export class KasaneHost {
 		} catch {
 			failed = true;
 		}
-		const pendingTasks = [...this.pending.values()];
+		const pendingTasks = [...this.pending.values(), ...this.pendingManifestChanges];
 		const pendingSettled = pendingTasks.map(trackSettled);
 		try {
 			await bounded(
@@ -861,7 +893,7 @@ export class KasaneHost {
 			);
 		} catch {
 			failed = true;
-			// Late /new or /resume startups dispose their runtime once quitRequested is seen; wait for that too.
+			// Wait for late startup disposal and manifest writes before attempting to finish quitting again.
 			pendingTasks.forEach((task, index) => {
 				if (!pendingSettled[index]!()) lateTasks.push(task.catch(() => {}));
 			});

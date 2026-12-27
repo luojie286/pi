@@ -1,4 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -76,7 +85,7 @@ it("stores manifests per project under agentDir/kasane without persisting runtim
 		expect(entries.map((entry) => entry.title)).toEqual(["任务一", "任务二"]);
 		expect(entries[0]).toMatchObject({
 			sessionId: s1.getSessionId(),
-			sessionFile: s1.getSessionFile()!,
+			sessionFile: realpathSync.native(s1.getSessionFile()!),
 			available: true,
 		});
 		expect(typeof entries[0].addedAt).toBe("number");
@@ -329,7 +338,7 @@ it("does not mix an earlier saving promise with a later revision when load() is 
 	}
 });
 
-it("validates root and entry schema on load", async () => {
+it("explains how to recover an unreadable manifest and protects it from writes", async () => {
 	const s = setup();
 	try {
 		const store = new ManifestStore(s.root, { agentDir: s.agentDir });
@@ -349,9 +358,33 @@ it("validates root and entry schema on load", async () => {
 		expect(await new ManifestStore(s.root, { agentDir: s.agentDir }).load()).toHaveLength(1);
 
 		writeFileSync(store.path, "{broken");
-		await expect(new ManifestStore(s.root, { agentDir: s.agentDir }).load()).rejects.toThrow(/JSON/i);
-		writeFileSync(store.path, JSON.stringify({ root: canonical(s.root), entries: [{ sessionFile: 123 }] }));
-		await expect(new ManifestStore(s.root, { agentDir: s.agentDir }).load()).rejects.toThrow(/entry/i);
+		await expect(store.load()).rejects.toThrow(/invalid Kasane manifest JSON.*backup/i);
+		await expect(store.rename(session.getSessionFile()!, "Never written")).rejects.toThrow(/backup/i);
+		expect(readFileSync(store.path, "utf8")).toBe("{broken");
+	} finally {
+		s.cleanup();
+	}
+});
+
+it("loads valid manifest entries and preserves malformed records through subsequent edits", async () => {
+	const s = setup();
+	try {
+		const store = new ManifestStore(s.root, { agentDir: s.agentDir });
+		const first = savedSession(s.root, s.sessionDir, "first").getSessionFile()!;
+		const next = savedSession(s.root, s.sessionDir, "next").getSessionFile()!;
+		await store.add({ sessionFile: first, title: "Valid" });
+		const raw = JSON.parse(readFileSync(store.path, "utf8"));
+		const malformed = [{ ...raw.entries[0], title: "" }, { sessionFile: 123 }, null];
+		raw.entries.unshift(...malformed);
+		writeFileSync(store.path, JSON.stringify(raw));
+
+		expect((await store.load()).map((entry) => entry.title)).toEqual(["Valid"]);
+		expect(store.invalidEntryCount).toBe(3);
+		await store.rename(first, "Renamed");
+		await store.add({ sessionFile: next, title: "Added" });
+		await store.remove(first);
+		expect(JSON.parse(readFileSync(store.path, "utf8")).entries.slice(1)).toEqual(malformed);
+		expect((await store.load()).map((entry) => entry.title)).toEqual(["Added"]);
 	} finally {
 		s.cleanup();
 	}

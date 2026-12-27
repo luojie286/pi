@@ -20,9 +20,12 @@ Use F6 or `/kasane` to open the panel, even while a response is streaming. Confl
 ## List, runtimes and temporary sessions
 
 - **List (on disk)**: `<agentDir>/kasane/<project-key>.json`, where `project-key` is the first 16 hex characters of the sha256 of the canonical project root. The file holds `{ "root", "entries" }`, each entry storing `sessionFile`, `sessionId`, `title` (manager name), `addedAt`, and optional reserved `cwd` / `worktree` fields. `root` is verified on load.
+- Use one Kasane window per project to manage the list. Separate processes can overwrite each other's list changes when they save. The conversation history files remain available in `/resume`.
 - Only sessions already written to disk and containing user or assistant messages can be added. Duplicate additions (same canonical `sessionFile`) are rejected.
 - Entries whose file is missing, has no valid header, or has a different header id show as `unavailable` and remain in the list until you remove them with `M`/`Delete`. They are never silently deleted.
+- Malformed records show a warning in the panel. They stay in the JSON file for repair while the well-formed entries remain usable. If the entire manifest cannot be read, move the file named in the warning aside as a backup, reopen the panel, and add sessions again with `A`.
 - **Runtimes (in memory)**: created when you open a listed item with Enter, or when the command-line session's file is already listed (then that item corresponds to the startup session). Started runtimes keep running in the background when you switch away.
+- A session opening in the background is discarded if you make a newer foreground selection before it finishes loading. You can open its history or list entry again after cleanup completes.
 - **Temporary sessions** (the command-line session when its file is not listed, `/new` sessions, non-listed `/resume` picks, and a current item after `M` removes it from the list) are ordinary unmanaged sessions. They are not added to the list and are not shown as panel rows. Only the foreground session is kept as a temporary runtime: opening `/new`, picking a non-listed session in `/resume`, or switching to a listed item replaces/disposes the previous temporary runtime. Listed runtimes are never interrupted by that switch. Esc closes the panel back to the current foreground session.
 - Drafts, unread flags, manual read-only flags and lock state stay in memory only.
 
@@ -57,7 +60,8 @@ Status labels: `not started`, `starting`, `idle`, `running`, `waiting`, `retryin
   - To manage a clone or fork, add it later with `A`. `/import` and extension `newSession`/`fork`/`switchSession` calls that replace the active session remain rejected.
 - Quit Pi with native `/quit` or `Ctrl+D` in an empty editor. If any session has a running turn or unsent draft, Kasane asks for confirmation once (`Y` to confirm, Esc to cancel); otherwise Pi quits immediately. Signal-triggered shutdown quits without prompting. `/kasane new` and `/kasane quit` have been removed.
   - If runtime cleanup (or a still-running `/new`/`/resume` startup) takes more than 10 seconds during quit, Kasane warns and re-enables exit keys instead of trapping input. If the slow work finishes afterwards (late `/new`/`/resume` runtimes are disposed without attaching), quitting continues and finishes automatically. You can also press `Ctrl+D` to retry quitting immediately, or `Ctrl+C` (after a timeout) to force-quit without waiting for stuck cleanup. Cleanup attempts that fail immediately are never retried automatically in a loop. Once quitting finishes (normally or forced), the CLI exits with `process.exit(0)` like native interactive shutdown so leftover extension timers or child processes cannot keep the process alive.
-- A `--api-key` given on startup is kept in memory and applied to every later Kasane runtime (`/new`, `/resume`, `/clone`, `/fork`) for that provider; it is never written to `auth.json`. It is also applied before `--models` / configured model-scope resolution so scope resolution can see the credential.
+  - Normal quit also waits for pending session list changes to reach disk.
+- A `--api-key` given on startup is kept in memory and applied to every later Kasane runtime (`/new`, `/resume`, `/clone`, `/fork`) for that provider. It is applied before auth filters the model scope. If `--models` or the configured scope matches multiple providers, use an explicit `--model` to identify which provider should receive the key.
 
 ## File and shell locks
 

@@ -38,6 +38,12 @@
 - Fixed a concurrent Kasane manifest `load()` overwriting local add/remove/rename changes whose disk write had not finished yet.
 - Fixed Kasane read-only sessions running `!` commands handled by `user_bash` extensions and keeping read-only tools blocked after removing the current item from the list.
 - Fixed CLI `--api-key` being lost in Kasane sessions opened after startup (`/new`, `/resume`, `/clone`, `/fork`) or missing while resolving `--models` / configured model scopes.
+- Fixed CLI `--api-key` being assigned based on existing credentials when a model scope names multiple providers.
+- Fixed Kasane starting a shell after cancellation during extension setup or after a session became read-only while waiting for the shell lock.
+- Fixed normal Kasane quit discarding pending session list changes.
+- Fixed Kasane switching away from a newer foreground session when an older session finishes loading.
+- Fixed malformed Kasane list records hiding the whole list and reduced the memory needed to add large history files.
+- Fixed Kasane showing the old foreground title after adding the current session and clearing lock status while other tools still wait.
 
 ## [1.5.2] - 2026-11-10
 
