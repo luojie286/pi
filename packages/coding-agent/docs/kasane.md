@@ -51,7 +51,10 @@ Status labels: `not started`, `starting`, `idle`, `running`, `waiting`, `retryin
   - Selecting a session never interrupts listed sessions running in the background. If the selected file is already listed, Kasane starts/activates that listed item; otherwise it opens as a foreground temporary session, replacing the previous temporary session. It is never added to the list automatically.
   - `Ctrl+R` edits `sessionName` (including for listed sessions); the manager title in the panel stays unchanged.
   - `Ctrl+D` cannot delete a session whose runtime is currently open in Kasane. Unstarted listed files can be deleted; their entries then show as `unavailable` until removed with `M`.
-- `fork`, `clone`, `import` and extension `newSession`/`fork`/`switchSession` replacement calls stay rejected in Kasane mode.
+- `/clone` and `/fork` work without replacing or interrupting the current session and **never add the result to the list automatically**:
+  - `/clone` clones the current branch into a new session file and opens it as a foreground temporary session. If the current session is a listed entry, its runtime stays alive in the background (and the clone's manager title starts empty, independent of the original manager title).
+  - `/fork` opens the native user-message selector. Choosing a message branches before that message into a new session, opens it as a foreground temporary session, and prefills its text in the editor.
+  - To manage a clone or fork, add it later with `A`. `/import` and extension `newSession`/`fork`/`switchSession` calls that replace the active session remain rejected.
 - Quit Pi with native `/quit` or `Ctrl+D` in an empty editor. If any session has a running turn or unsent draft, Kasane asks for confirmation once (`Y` to confirm, Esc to cancel); otherwise Pi quits immediately. Signal-triggered shutdown quits without prompting. `/kasane new` and `/kasane quit` have been removed.
 
 ## File and shell locks

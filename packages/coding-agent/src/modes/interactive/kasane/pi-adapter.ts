@@ -15,6 +15,7 @@ export interface ManagedView {
 	footer: Component;
 	command(text: string): boolean;
 	resume(info: SessionInfo): void;
+	forkEntry(entryId: string, selectedText: string): void;
 	deleteBlockReason(path: string): string | undefined;
 	renameOpenSession(path: string, name: string): boolean;
 	close(fromSignal: boolean): void;
@@ -30,13 +31,18 @@ export async function createChild(
 	factory: CreateAgentSessionRuntimeFactory,
 	agentDir: string,
 	manager: SessionManager,
-	reason: "new" | "resume",
+	reason: "new" | "resume" | "fork",
+	previousSessionFile?: string,
 ) {
 	const runtime = await createAgentSessionRuntime(factory, {
 		agentDir,
 		cwd: manager.getCwd(),
 		sessionManager: manager,
-		sessionStartEvent: { type: "session_start", reason },
+		sessionStartEvent: {
+			type: "session_start",
+			reason,
+			...(previousSessionFile !== undefined ? { previousSessionFile } : {}),
+		},
 	});
 	const failure = runtime.diagnostics.find((d) => d.type === "error");
 	if (failure) {

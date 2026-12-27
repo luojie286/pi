@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import {
 	isKeyRelease,
 	type KeyId,
@@ -9,7 +10,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AgentSessionRuntime, CreateAgentSessionRuntimeFactory } from "../../../core/agent-session-runtime.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
-import type { SessionInfo, SessionManager } from "../../../core/session-manager.ts";
+import { type SessionInfo, SessionManager } from "../../../core/session-manager.ts";
 import type { InteractiveModeOptions } from "../interactive-mode.ts";
 import { type LockBackend, LockTable, MemoryLockBackend } from "./locks.ts";
 import { checkSessionAvailability, type ManifestEntry, ManifestStore } from "./manifest.ts";
@@ -63,6 +64,28 @@ async function bounded(operation: Promise<void>) {
  * order; runtimes are created on demand and keep running in the background once
  * started. At most one unmanaged (temporary) session lives at a time, in the foreground.
  */
+/** Build a separate branched SessionManager from source without mutating the running source instance. */
+function createForkedManager(source: SessionManager, targetLeafId: string | null): SessionManager {
+	if (source.isPersisted()) {
+		const file = source.getSessionFile();
+		if (!file || !existsSync(file)) {
+			throw new Error("This session has not been saved yet. Send a message before cloning or forking it.");
+		}
+		const dir = source.getSessionDir();
+		if (!targetLeafId) {
+			const created = SessionManager.create(source.getCwd(), dir);
+			created.newSession({ parentSession: file });
+			return created;
+		}
+		const forked = SessionManager.open(file, dir);
+		if (!forked.createBranchedSession(targetLeafId)) throw new Error("Failed to create forked session");
+		return forked;
+	}
+	const freshHeader = SessionManager.inMemory(source.getCwd()).getHeader()!;
+	const branch = targetLeafId ? source.getBranch(targetLeafId) : [];
+	return SessionManager.inMemory(source.getCwd(), undefined, [freshHeader, ...branch]);
+}
+
 export class KasaneHost {
 	private readonly registry = new Registry<Tab>();
 	private readonly manifest: ManifestStore;
@@ -196,6 +219,7 @@ export class KasaneHost {
 			update: (event) => this.update(tab, event),
 			command: (text) => this.command(tab, text),
 			resume: (info) => this.dispatch(() => this.openFromResume(info)),
+			forkEntry: (entryId, selectedText) => this.dispatch(() => this.forkEntry(tab, entryId, selectedText)),
 			deleteBlockReason: (path) => {
 				const file = canonical(path);
 				if (this.tabForFile(file) || this.openingFiles.has(file)) {
@@ -253,6 +277,7 @@ export class KasaneHost {
 		} catch (error) {
 			this.failed(tab, error);
 		}
+		return tab;
 	}
 
 	private update(tab: Tab, event: Update) {
@@ -360,16 +385,18 @@ export class KasaneHost {
 			});
 			return true;
 		}
-		if (action === "/new" || action === "/resume") {
+		if (action === "/new" || action === "/resume" || action === "/clone" || action === "/fork") {
 			this.dispatch(() => {
 				if (tab !== this.registry.active) return;
 				if (action === "/resume") tab.mode.showSessionSelector();
-				else this.newTemporarySession();
+				else if (action === "/new") this.newTemporarySession();
+				else if (action === "/clone") this.cloneSession(tab);
+				else tab.mode.showUserMessageSelector();
 			});
 			return true;
 		}
-		if (["/fork", "/clone", "/import"].includes(action)) {
-			this.warn("Kasane does not replace sessions with fork, clone or import. Use /resume or the manager panel");
+		if (action === "/import") {
+			this.warn("Kasane does not import into a managed session. Use /resume or the manager panel");
 			return true;
 		}
 		return false;
@@ -382,17 +409,55 @@ export class KasaneHost {
 		this.startRuntime(manager, "new", undefined, key);
 	}
 
+	private cloneSession(tab: Tab) {
+		const source = tab.session.sessionManager;
+		const leafId = source.getLeafId();
+		if (!leafId) {
+			this.warn("Nothing to clone yet");
+			return;
+		}
+		this.openForkedSession(source, leafId, undefined);
+	}
+
+	private forkEntry(tab: Tab, entryId: string, selectedText: string) {
+		const selected = tab.session.sessionManager.getEntry(entryId);
+		if (!selected) {
+			this.warn("Invalid message for forking");
+			return;
+		}
+		// Match native /fork (position "before"): branch before the chosen user message and prefill its text.
+		this.openForkedSession(tab.session.sessionManager, selected.parentId, selectedText);
+	}
+
+	private openForkedSession(source: SessionManager, targetLeafId: string | null, draftText: string | undefined) {
+		let manager: SessionManager;
+		try {
+			manager = createForkedManager(source, targetLeafId);
+		} catch (error) {
+			this.warn(error);
+			return;
+		}
+		const file = manager.getSessionFile();
+		const key = file ? canonical(file) : manager.getSessionId();
+		// Clones/forks open as temporary foreground sessions and never auto-join the manager list.
+		this.startRuntime(manager, "fork", undefined, key, {
+			previousSessionFile: source.getSessionFile(),
+			draftText,
+		});
+	}
+
 	private startRuntime(
 		manager: SessionManager,
-		reason: "new" | "resume",
+		reason: "new" | "resume" | "fork",
 		managerTitle: string | undefined,
 		key: string,
+		options?: { previousSessionFile?: string; draftText?: string },
 	) {
 		if (this.pending.has(key)) return;
 		const identity = this.registry.identify(manager);
 		this.openingFiles.add(key);
 		this.registry.active?.mode.refreshView();
-		const opening = createChild(this.factory, this.agentDir, manager, reason)
+		const opening = createChild(this.factory, this.agentDir, manager, reason, options?.previousSessionFile)
 			.then(
 				async (runtime) => {
 					await this.editorReleased;
@@ -412,7 +477,7 @@ export class KasaneHost {
 							return;
 						}
 						try {
-							this.attach(
+							const attached = this.attach(
 								runtime,
 								identity,
 								{
@@ -422,6 +487,9 @@ export class KasaneHost {
 								true,
 								managerTitle,
 							);
+							if (options?.draftText && this.registry.current(attached)) {
+								attached.mode.previewDocument(options.draftText);
+							}
 						} catch (error) {
 							void runtime.dispose().catch((e) => this.warn(e));
 							throw error;

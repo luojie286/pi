@@ -13,7 +13,7 @@ import { KasaneHost } from "../../src/modes/interactive/kasane/host.ts";
 import { ManifestStore } from "../../src/modes/interactive/kasane/manifest.ts";
 import { label } from "../../src/modes/interactive/kasane/status.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
-import { createHarness, getAssistantTexts, type Harness } from "../suite/harness.ts";
+import { createHarness, getAssistantTexts, getMessageText, type Harness } from "../suite/harness.ts";
 import { FakeTerminal } from "./fake-terminal.ts";
 
 const toggle = "\x1b[17~";
@@ -538,7 +538,7 @@ it("/resume in manager mode is project-only, keeps running list entries alive, a
 			.spyOn(foreground, "executeBash")
 			.mockResolvedValue({ output: "ok", exitCode: 0, cancelled: false, truncated: false });
 		const editor = foreground.extensionRunner.getUIContext();
-		for (const text of ["/fork", "/clone", "/import missing.jsonl", "!echo allowed"]) {
+		for (const text of ["/import missing.jsonl", "!echo allowed"]) {
 			editor.setEditorText(text);
 			s.send(enter);
 			await new Promise<void>((resolve) => setImmediate(resolve));
@@ -553,6 +553,87 @@ it("/resume in manager mode is project-only, keeps running list entries alive, a
 		alphaGate.resolve();
 		await s.cleanup();
 		if (otherDir) rmSync(otherDir, { recursive: true, force: true });
+	}
+}, 20000);
+
+it("supports /clone and /fork into temporary foreground sessions without adding them to the list", async () => {
+	let baseFile = "";
+	const forkPrompt = "fork point one unique marker";
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const base = writeSeedSession(cwd, sessionDir, "base question", "Base Session Name");
+			base.appendMessage({ role: "user", content: forkPrompt, timestamp: Date.now() + 1000 });
+			baseFile = base.getSessionFile()!;
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			await store.add({ sessionFile: baseFile, title: "Clone Base" });
+		},
+	});
+	try {
+		s.openRow("Clone Base");
+		await s.ready(1);
+		const originalSessionId = s.created[1].session.sessionId;
+
+		// /clone creates a new session file opened as a temporary foreground session; list unchanged.
+		s.device.writes = [];
+		s.send(paste("/clone"), enter);
+		await s.ready(2);
+		const clone = s.created[2];
+		expect(s.host.foregroundSessionId).toBe(clone.session.sessionId);
+		expect(s.host.foregroundSessionId).not.toBe(originalSessionId);
+		expect(clone.session.sessionId).not.toBe(originalSessionId);
+		expect(s.host.rows()).toHaveLength(1);
+		expect(s.host.rows()[0].title).toBe("Clone Base");
+		const cloneFile = clone.session.sessionManager.getSessionFile()!;
+		expect(cloneFile).not.toBe(baseFile);
+		expect(existsSync(cloneFile)).toBe(true);
+		expect(existsSync(baseFile)).toBe(true);
+		// Native sessionName is preserved as in Pi, but the manager title is never copied (not in list).
+		expect(clone.session.sessionName).toBe("Base Session Name");
+		expect(s.host.rows().some((r) => r.title === clone.session.sessionName)).toBe(false);
+		const cloneUserTexts = clone.session.sessionManager
+			.buildSessionContext()
+			.messages.filter((m) => m.role === "user")
+			.map(getMessageText);
+		expect(cloneUserTexts.some((t) => t.includes("base question"))).toBe(true);
+		expect(cloneUserTexts.some((t) => t.includes(forkPrompt))).toBe(true);
+
+		// Switch back to the original listed session: its runtime is reused, still intact.
+		s.openRow("Clone Base");
+		await s.ready(1);
+		expect(s.host.foregroundSessionId).toBe(originalSessionId);
+		expect(s.created).toHaveLength(3);
+
+		// /fork shows the native user-message selector; the chosen point opens as a temporary session.
+		s.device.writes = [];
+		s.send(paste("/fork"), enter);
+		await vi.waitFor(() => expect(plain(s.device.writes)).toContain(forkPrompt));
+		const expectedList = s.created[1].session.getUserMessagesForForking();
+		const last = expectedList[expectedList.length - 1]!;
+		expect(last.text).toContain(forkPrompt);
+		s.device.writes = [];
+		s.send(enter); // selector pre-selects the last user message
+		await s.ready(3);
+		const forked = s.created[3];
+		expect(s.host.foregroundSessionId).toBe(forked.session.sessionId);
+		expect(s.host.rows()).toHaveLength(1);
+		expect(s.host.rows()[0].title).toBe("Clone Base");
+		// Native fork prefills the chosen message text and branches before it.
+		expect(forked.session.extensionRunner.getUIContext().getEditorText()).toContain(forkPrompt);
+		const forkUserTexts = forked.session.sessionManager
+			.buildSessionContext()
+			.messages.filter((m) => m.role === "user")
+			.map(getMessageText);
+		expect(forkUserTexts.some((t) => t.includes("base question"))).toBe(true);
+		expect(forkUserTexts.some((t) => t.includes(forkPrompt))).toBe(false);
+
+		// Original listed runtime is still alive and reused when switching back.
+		s.openRow("Clone Base");
+		await s.ready(1);
+		expect(s.host.foregroundSessionId).toBe(originalSessionId);
+		expect(s.created).toHaveLength(4);
+	} finally {
+		await s.cleanup();
 	}
 }, 20000);
 

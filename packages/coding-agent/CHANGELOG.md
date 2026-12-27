@@ -6,6 +6,7 @@
 
 - Added [Kasane](docs/kasane.md) for concurrent fullscreen conversations and independent drafts, managed through a per-project session list stored in `<agentDir>/kasane/` with manager-only titles, on-demand runtimes, background execution, and manual read-only toggles.
 - Added per-file and project-level shell locks shared across Kasane sessions (FIFO, abortable, 60s default timeout returning errors to the model).
+- Added `/clone` and `/fork` in Kasane so a cloned or forked session opens as a temporary foreground session without replacing the original session or entering the manager list.
 
 ### Changed
 

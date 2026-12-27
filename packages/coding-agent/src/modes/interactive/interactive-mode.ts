@@ -5791,11 +5791,7 @@ export class InteractiveMode {
 		});
 	}
 
-	private showUserMessageSelector(): void {
-		if (this.options.managed) {
-			this.rejectReplacement();
-			return;
-		}
+	showUserMessageSelector(): void {
 		const userMessages = this.session.getUserMessagesForForking();
 
 		if (userMessages.length === 0) {
@@ -5810,6 +5806,13 @@ export class InteractiveMode {
 				userMessages.map((m) => ({ id: m.entryId, text: m.text })),
 				async (entryId) => {
 					done();
+					// In Kasane, forking opens a new unmanaged session instead of replacing this one.
+					if (this.options.managed) {
+						const selected = userMessages.find((m) => m.entryId === entryId);
+						this.options.managed.forkEntry(entryId, selected?.text ?? "");
+						this.ui.requestRender();
+						return;
+					}
 					try {
 						const result = await this.runtimeHost.fork(entryId);
 						if (result.cancelled) {
