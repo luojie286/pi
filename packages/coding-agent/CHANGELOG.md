@@ -44,6 +44,7 @@
 - Fixed Kasane switching away from a newer foreground session when an older session finishes loading.
 - Fixed malformed Kasane list records hiding the whole list and reduced the memory needed to add large history files.
 - Fixed Kasane showing the old foreground title after adding the current session and clearing lock status while other tools still wait.
+- Fixed slow switches back to long Kasane conversations and delayed keyboard feedback in the manager panel.
 
 ## [1.5.2] - 2026-11-10
 

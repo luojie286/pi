@@ -232,11 +232,15 @@ export class KasaneHost {
 		) {
 			if (this.overlay) this.dismiss();
 			else this.panel();
+			tab.mode.refreshView("input");
 			return true;
 		}
 		if (this.overlay) {
+			// The panel is keyboard-only. Pointer motion must not schedule a frame for every cell.
+			if (data.startsWith("\x1b[<") || data.startsWith("\x1b[M")) return true;
 			this.overlay.panel.handleInput(data);
-			this.registry.active?.mode.refreshView();
+			// A handoff already paints the new view synchronously.
+			if (this.registry.active === tab) tab.mode.refreshView("input");
 			return true;
 		}
 		return false;

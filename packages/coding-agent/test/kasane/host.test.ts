@@ -12,7 +12,8 @@ import { SessionManager } from "../../src/core/session-manager.ts";
 import { KasaneHost } from "../../src/modes/interactive/kasane/host.ts";
 import { ManifestStore } from "../../src/modes/interactive/kasane/manifest.ts";
 import { label } from "../../src/modes/interactive/kasane/status.ts";
-import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
+import { initTheme, setTheme, theme } from "../../src/modes/interactive/theme/theme.ts";
+import { loadAllHighlightLanguages } from "../../src/utils/syntax-highlight.ts";
 import { createHarness, getAssistantTexts, getMessageText, type Harness } from "../suite/harness.ts";
 import { FakeTerminal } from "./fake-terminal.ts";
 
@@ -734,6 +735,96 @@ it("supports /clone and /fork into temporary foreground sessions without adding 
 		await s.ready(1);
 		expect(s.host.foregroundSessionId).toBe(originalSessionId);
 		expect(s.created).toHaveLength(4);
+	} finally {
+		await s.cleanup();
+	}
+}, 20000);
+
+it("paints panel input on the next tick without clearing the screen or repainting on mouse motion", async () => {
+	const s = await startHost();
+	try {
+		s.device.writes = [];
+		s.send(toggle);
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		expect(plain(s.device.writes)).toContain("Kasane");
+
+		s.device.writes = [];
+		s.send("/", "a", "b");
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		expect(plain(s.device.writes)).toContain("ab");
+		expect(s.device.writes.join("")).not.toContain("\x1b[2J");
+		expect(s.device.writes.filter((chunk) => chunk.includes("\x1b[?2026h"))).toHaveLength(1);
+
+		s.device.writes = [];
+		s.send("\x1b[<35;12;8M");
+		await new Promise<void>((resolve) => process.nextTick(resolve));
+		expect(s.device.writes).toEqual([]);
+	} finally {
+		await s.cleanup();
+	}
+});
+
+it("reuses unchanged Markdown across switches while painting new replies, widths and colors", async () => {
+	const widths: number[] = [];
+	const s = await startHost({
+		storage: "disk",
+		extensionFactories: [
+			(pi) => {
+				pi.registerMarkdownTransformer((markdown, context) => {
+					if (markdown === "cached question") widths.push(context.availableWidth);
+					return markdown;
+				});
+			},
+		],
+		prepare: async ({ cwd, sessionDir }) => {
+			const store = new ManifestStore(cwd, { agentDir: cwd });
+			const a = writeSeedSession(cwd, sessionDir, "cached question");
+			const b = writeSeedSession(cwd, sessionDir, "other question");
+			await store.add({ sessionFile: a.getSessionFile()!, title: "Alpha" });
+			await store.add({ sessionFile: b.getSessionFile()!, title: "Beta" });
+		},
+	});
+	try {
+		s.openRow("Alpha");
+		await s.ready(1);
+		await loadAllHighlightLanguages();
+		await s.settle();
+		expect(widths.length).toBeGreaterThan(0);
+		const originalWidth = widths.at(-1)!;
+		widths.length = 0;
+
+		// Starting Beta also initializes the shared theme. It must not discard Alpha's rendered history.
+		s.openRow("Beta");
+		await s.ready(2);
+		const alpha = s.created[1];
+		alpha.setResponses([fauxAssistantMessage("completed in background")]);
+		await alpha.session.prompt("background prompt");
+		s.device.writes = [];
+		s.openRow("Alpha");
+		expect(plain(s.device.writes)).toContain("cached question");
+		expect(plain(s.device.writes)).toContain("completed in background");
+		expect(widths).toEqual([]);
+
+		s.openRow("Beta");
+		s.openRow("Alpha");
+		expect(widths).toEqual([]);
+
+		s.openRow("Beta");
+		s.device.columns = 58;
+		s.device.resize?.();
+		s.openRow("Alpha");
+		expect(widths).toHaveLength(1);
+		expect(widths[0]).toBeLessThan(originalWidth);
+
+		s.openRow("Beta");
+		expect(setTheme(theme.appearance === "dark" ? "light" : "dark").success).toBe(true);
+		s.device.writes = [];
+		s.openRow("Alpha");
+		expect(widths).toHaveLength(2);
+		expect(s.device.writes.join("")).toContain(theme.getBgAnsi("userMessageBg"));
+		s.openRow("Beta");
+		s.openRow("Alpha");
+		expect(widths).toHaveLength(2);
 	} finally {
 		await s.cleanup();
 	}

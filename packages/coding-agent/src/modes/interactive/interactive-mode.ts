@@ -7,6 +7,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
 import {
@@ -37,6 +38,7 @@ import {
 	type DefaultTextStyle,
 	fuzzyFilter,
 	getCapabilities,
+	getCellDimensions,
 	hyperlink,
 	Markdown,
 	matchesKey,
@@ -469,6 +471,19 @@ interface ExtensionChangelogUpdate {
 	markdown: string;
 }
 
+// A new session can recreate the same theme. Compare resolved colors, not the shared theme proxy
+// or just the name (a custom theme can be edited in place).
+function getViewAppearance() {
+	return {
+		name: theme.name,
+		appearance: theme.appearance,
+		mode: theme.getColorMode(),
+		colors: theme.colors,
+		capabilities: getCapabilities(),
+		cell: getCellDimensions(),
+	};
+}
+
 export class InteractiveMode {
 	private runtimeHost: AgentSessionRuntime;
 	private renderer: TuiMainScreen | TuiAltScreen;
@@ -498,6 +513,7 @@ export class InteractiveMode {
 	private version: string;
 	private isInitialized = false;
 	private paused = false;
+	private viewAppearance?: ReturnType<typeof getViewAppearance>;
 	private readonly cancelDialogs = new Set<() => void>();
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
@@ -1162,12 +1178,8 @@ export class InteractiveMode {
 		// Render initial messages AFTER showing loaded resources
 		this.renderInitialMessages();
 
-		// Set up theme file watcher
-		onThemeChange(() => {
-			this.ui.invalidate();
-			this.updateEditorBorderColor();
-			this.ui.requestRender();
-		});
+		// A session can finish initializing after another view has taken the terminal.
+		if (!this.paused) this.watchTheme();
 
 		// Set up git branch watcher (uses provider instead of footer)
 		this.footerDataProvider.onBranchChange(() => {
@@ -7519,8 +7531,20 @@ export class InteractiveMode {
 	showPanel(panel: Component): OverlayHandle {
 		return this.ui.showOverlay(panel, { width: "94%", maxHeight: "90%" });
 	}
-	refreshView() {
-		this.ui.requestRender();
+	refreshView(priority: "normal" | "input" = "normal") {
+		if (priority === "input") this.renderer.requestImmediateRender();
+		else this.ui.requestRender();
+	}
+
+	private watchTheme() {
+		if (this.options.managed) this.viewAppearance = getViewAppearance();
+		onThemeChange(() => {
+			// The next session applies its theme before installing its own watcher.
+			if (!this.mounted) return;
+			if (this.options.managed) this.viewAppearance = getViewAppearance();
+			this.ui.invalidate();
+			this.updateEditorBorderColor();
+		});
 	}
 
 	pauseView() {
@@ -7536,16 +7560,18 @@ export class InteractiveMode {
 		if (!this.isInitialized || !this.paused) return;
 		this.paused = false;
 		setKeybindings(this.keybindings);
-		onThemeChange(() => {
-			this.ui.invalidate();
-			this.updateEditorBorderColor();
-			this.ui.requestRender();
-		});
 		this.registerSignalHandlers();
 		this.ui.start();
 		this.activeStatusIndicator?.start();
 		this.bashComponent?.setAnimating(true);
-		this.ui.invalidate();
+		const previous = this.viewAppearance;
+		this.watchTheme();
+		// Repaint the whole terminal, but keep individual Markdown and tool caches. Components
+		// already track their own content and render width, including updates received while paused.
+		if (!isDeepStrictEqual(previous, this.viewAppearance)) {
+			this.ui.invalidate();
+			this.updateEditorBorderColor();
+		}
 		this.ui.renderNow(true);
 	}
 
