@@ -1,5 +1,5 @@
 // vitest: isolated (InteractiveMode owns global theme and keybindings)
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -260,6 +260,27 @@ it("maps the command-line startup session to its manifest entry when the file is
 		await s.cleanup();
 	}
 }, 20000);
+
+it("reads panel rows from memory without resolving paths on the filesystem", async () => {
+	const s = await startHost({
+		storage: "disk",
+		prepare: async ({ cwd, sessionDir }) => {
+			const manager = writeSeedSession(cwd, sessionDir, "saved task");
+			await new ManifestStore(cwd, { agentDir: cwd }).add({ sessionFile: manager.getSessionFile()!, title: "Task" });
+		},
+	});
+	try {
+		const resolvePath = vi.spyOn(realpathSync, "native");
+		try {
+			expect(s.host.rows().map((row) => row.title)).toEqual(["Task"]);
+			expect(resolvePath).not.toHaveBeenCalled();
+		} finally {
+			resolvePath.mockRestore();
+		}
+	} finally {
+		await s.cleanup();
+	}
+});
 
 it("keeps a selected live session in the foreground when an older startup finishes", async () => {
 	const entered = Promise.withResolvers<void>();

@@ -54,8 +54,8 @@ export class ToolExecutionComponent extends Container {
 	private cwd: string;
 	private executionStarted = false;
 	private argsComplete = false;
-	/** `updateArgs()` ran since the last display update; the next render applies it. */
-	private argsPending = false;
+	/** Streaming arguments and results are applied together when the row is next rendered. */
+	private displayPending = false;
 	private result?: {
 		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 		isError: boolean;
@@ -177,7 +177,7 @@ export class ToolExecutionComponent extends Container {
 	 */
 	updateArgs(args: any): void {
 		this.args = args;
-		this.argsPending = true;
+		this.displayPending = true;
 		this.ui.requestRender();
 	}
 
@@ -205,6 +205,11 @@ export class ToolExecutionComponent extends Container {
 	): void {
 		this.result = result;
 		this.isPartial = isPartial;
+		if (isPartial) {
+			// A paused TUI still receives tool events. Avoid running the renderer until it can paint a frame.
+			this.displayPending = true;
+			return;
+		}
 		this.updateDisplay();
 	}
 
@@ -234,7 +239,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		if (this.argsPending) this.updateDisplay();
+		if (this.displayPending) this.updateDisplay();
 		if (this.hideComponent) {
 			return [];
 		}
@@ -278,7 +283,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private updateDisplay(): void {
-		this.argsPending = false;
+		this.displayPending = false;
 		const bgFn = this.isPartial
 			? (text: string) => theme.bg("toolPendingBg", text)
 			: this.result?.isError

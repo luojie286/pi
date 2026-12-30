@@ -584,6 +584,27 @@ describe("ToolExecutionComponent parity", () => {
 		expect(renderCalls - callsBefore).toBe(2);
 	});
 
+	test("renders only the latest partial tool result when a frame is painted", () => {
+		const renderResult = vi.fn<NonNullable<ToolDefinition["renderResult"]>>((result) => {
+			const first = result.content[0];
+			return new Text(first?.type === "text" ? first.text : "", 0, 0);
+		});
+		const definition: ToolDefinition = { ...createBaseToolDefinition(), renderResult };
+		const component = new ToolExecutionComponent("tool", "tool-id", {}, {}, definition, createFakeTui(), ".");
+		for (let i = 0; i < 200; i++) {
+			component.updateResult({ content: [{ type: "text", text: `progress ${i}` }], isError: false }, true);
+		}
+		expect(renderResult).not.toHaveBeenCalled();
+		expect(stripAnsi(component.render(80).join("\n"))).toContain("progress 199");
+		component.render(80);
+		expect(renderResult).toHaveBeenCalledTimes(1);
+
+		component.updateResult({ content: [{ type: "text", text: "never painted" }], isError: false }, true);
+		component.updateResult({ content: [{ type: "text", text: "finished" }], isError: false });
+		expect(stripAnsi(component.render(80).join("\n"))).toContain("finished");
+		expect(renderResult).toHaveBeenCalledTimes(2);
+	});
+
 	test("trims trailing blank display lines from read results", () => {
 		const component = new ToolExecutionComponent(
 			"read",

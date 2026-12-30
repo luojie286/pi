@@ -11,6 +11,7 @@ import {
 import type { AgentSessionRuntime, CreateAgentSessionRuntimeFactory } from "../../../core/agent-session-runtime.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { type SessionInfo, SessionManager } from "../../../core/session-manager.ts";
+import { getPathComparisonKey } from "../../../utils/paths.ts";
 import type { InteractiveModeOptions } from "../interactive-mode.ts";
 import { type LockBackend, LockTable, MemoryLockBackend } from "./locks.ts";
 import { checkSessionAvailability, type ManifestEntry, ManifestStore } from "./manifest.ts";
@@ -417,7 +418,7 @@ export class KasaneHost {
 	}
 
 	private entryForFile(file: string) {
-		return this.manifest.entries.find((entry) => canonical(entry.sessionFile) === file);
+		return this.manifest.entries.find((entry) => getPathComparisonKey(entry.sessionFile) === file);
 	}
 
 	private tabForFile(file?: string) {
@@ -573,7 +574,7 @@ export class KasaneHost {
 	}
 
 	private openManifestEntry(entry: ManifestEntry) {
-		const file = canonical(entry.sessionFile);
+		const file = getPathComparisonKey(entry.sessionFile);
 		this.foregroundRequest = file;
 		const live = this.tabForFile(file);
 		if (live) {
@@ -652,7 +653,8 @@ export class KasaneHost {
 
 	rows(): Row[] {
 		return this.manifest.entries.map((entry) => {
-			const file = canonical(entry.sessionFile);
+			// The manifest already resolves these paths on load or add. Painting must not query the disk.
+			const file = getPathComparisonKey(entry.sessionFile);
 			const tab = this.tabForFile(file);
 			const opening = this.openingFiles.get(file);
 			const status: Status = tab
@@ -738,7 +740,7 @@ export class KasaneHost {
 			case "rename": {
 				const entry = this.entryForFile(action.id);
 				if (!entry) return;
-				const live = this.tabForFile(canonical(entry.sessionFile));
+				const live = this.tabForFile(action.id);
 				this.saveManifestChange(this.manifest.rename(entry.sessionFile, action.value), (updated) => {
 					if (live && this.registry.current(live)) live.managerTitle = updated.title;
 					this.registry.active?.mode.refreshView();
@@ -748,7 +750,7 @@ export class KasaneHost {
 			case "readOnly": {
 				const entry = this.entryForFile(action.id);
 				if (!entry) return;
-				const file = canonical(entry.sessionFile);
+				const file = action.id;
 				const enable = !this.readOnly.has(file);
 				if (enable) this.readOnly.add(file);
 				else this.readOnly.delete(file);
@@ -772,7 +774,7 @@ export class KasaneHost {
 	}
 
 	private removeEntry(entry: ManifestEntry) {
-		const file = canonical(entry.sessionFile);
+		const file = getPathComparisonKey(entry.sessionFile);
 		const live = this.tabForFile(file);
 		const isCurrent = !!live && live === this.registry.active;
 		if (live) {
@@ -814,7 +816,7 @@ export class KasaneHost {
 							this.saveManifestChange(
 								this.manifest.add({ sessionFile: info.path, sessionId: info.id, title, cwd: info.cwd }),
 								(entry) => {
-									const live = this.tabForFile(canonical(entry.sessionFile));
+									const live = this.tabForFile(getPathComparisonKey(entry.sessionFile));
 									if (live) live.managerTitle = entry.title;
 									this.panel();
 								},

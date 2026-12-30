@@ -76,10 +76,11 @@ export class Panel implements Component {
 		this.entry?.input.invalidate();
 	}
 
-	private filtered() {
-		const rows = this.options.rows().filter((r) => r.title.toLowerCase().includes(this.filter.toLowerCase()));
-		if (!rows.some((row) => row.id === this.selection)) this.selection = rows[0]?.id;
-		return rows;
+	private filtered(rows: Row[]) {
+		const query = this.filter.toLowerCase();
+		const matching = query ? rows.filter((row) => row.title.toLowerCase().includes(query)) : rows;
+		if (!matching.some((row) => row.id === this.selection)) this.selection = matching[0]?.id;
+		return matching;
 	}
 
 	handleInput(data: string) {
@@ -106,7 +107,7 @@ export class Panel implements Component {
 			}
 			return;
 		}
-		const rows = this.filtered();
+		const rows = this.filtered(this.options.rows());
 		const id = this.selection;
 		const index = rows.findIndex((row) => row.id === id);
 		const move = keys.matches(data, "tui.select.down") ? 1 : keys.matches(data, "tui.select.up") ? -1 : 0;
@@ -146,7 +147,7 @@ export class Panel implements Component {
 				line(`${key("app.kasane.accept")} confirm · Esc cancel`),
 			];
 		const all = this.options.rows();
-		const rows = this.filtered();
+		const rows = this.filtered(all);
 		const foreground = this.options.foreground?.() ?? all.find((r) => r.active)?.title ?? "";
 		const lines = [
 			line(theme.fg("accent", theme.bold(`Kasane · ${all.length} sessions · ${summary(all.map((r) => r.status))}`))),

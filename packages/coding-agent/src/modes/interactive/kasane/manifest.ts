@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { getAgentDir } from "../../../config.ts";
 import { type FileEntry, SessionManager } from "../../../core/session-manager.ts";
+import { getPathComparisonKey } from "../../../utils/paths.ts";
 import { canonical } from "./registry.ts";
 
 export type SessionAvailability = { available: true } | { available: false; unavailableReason: string };
@@ -307,7 +308,7 @@ export class ManifestStore {
 			try {
 				const stored = parseStoredEntry(rawItem);
 				if (stored) {
-					const fileKey = canonical(stored.sessionFile);
+					const fileKey = getPathComparisonKey(stored.sessionFile);
 					if (seen.has(fileKey)) continue;
 					const availability = checkSessionAvailability(stored.sessionFile, stored.sessionId);
 					snapshot.items.push({ ...stored, ...availability });
